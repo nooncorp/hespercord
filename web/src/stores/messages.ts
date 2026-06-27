@@ -112,14 +112,30 @@ function decryptEnvelope(env: api.MessageEnvelope): DecryptedMessage {
     timestamp: env.timestamp,
   }
 
-  const guildKey = useGuildStore.getState().guildKeys[env.guild_id]
-  if (!guildKey) {
-    return { ...base, error: 'missing guild key' }
-  }
+  const guildState = useGuildStore.getState()
+  const guildKey = guildState.guildKeys[env.guild_id]
+  const epochKeys = guildState.guildKeysByEpoch[env.guild_id] || {}
 
   try {
     const ctBytes = fromBase64(env.ciphertext_b64)
-    const plaintext = decryptMessage(guildKey, ctBytes)
+
+    // Try current key first, then epoch keys.
+    let plaintext: Uint8Array | null = null
+    if (guildKey) {
+      try { plaintext = decryptMessage(guildKey, ctBytes) } catch { /* try epoch keys */ }
+    }
+    if (!plaintext) {
+      for (const key of Object.values(epochKeys)) {
+        try {
+          plaintext = decryptMessage(key, ctBytes)
+          break
+        } catch { /* try next */ }
+      }
+    }
+    if (!plaintext) {
+      return { ...base, error: 'missing guild key' }
+    }
+
     const inner = JSON.parse(new TextDecoder().decode(plaintext))
 
     const senderPub = fromBase64(env.sender_pub)

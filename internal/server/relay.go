@@ -19,20 +19,29 @@ type RelayStore struct {
 	mu            sync.RWMutex
 	users         map[string]*protocol.User                       // pubkey -> user
 	messages      map[string][]protocol.MessageEnvelope           // guildID -> messages
-	keys          map[string]map[string][]protocol.SealedKeyEntry // guildID -> recipientPub -> sealed keys
 	dms           map[string][]protocol.DMMessage                 // sorted-key -> messages
 	signalBundles map[string]SignalPreKeyBundle                   // pubkey -> bundle
 	signalOTKs    map[string][]SignalOneTimePreKey                // pubkey -> one-time prekeys
+	stateBlobs    map[string]stateBlob                            // guildID -> encrypted state blob
+	keysV2        map[string]map[string][]protocol.SealedKeyV2     // guildID -> recipientHash -> sealed keys (multi-epoch)
+	guildsBlobs   map[string]string                                // pubKeyHash -> encrypted guilds blob
+}
+
+type stateBlob struct {
+	epoch            int
+	encryptedBlobB64 string
 }
 
 func NewRelayStore() *RelayStore {
 	return &RelayStore{
 		users:         make(map[string]*protocol.User),
 		messages:      make(map[string][]protocol.MessageEnvelope),
-		keys:          make(map[string]map[string][]protocol.SealedKeyEntry),
 		dms:           make(map[string][]protocol.DMMessage),
 		signalBundles: make(map[string]SignalPreKeyBundle),
 		signalOTKs:    make(map[string][]SignalOneTimePreKey),
+		stateBlobs:    make(map[string]stateBlob),
+		keysV2:        make(map[string]map[string][]protocol.SealedKeyV2),
+		guildsBlobs:   make(map[string]string),
 	}
 }
 
@@ -70,38 +79,6 @@ func (s *RelayStore) ListUsers() []protocol.User {
 		out = append(out, *u)
 	}
 	return out
-}
-
-// ---------------------------------------------------------------------------
-// Guild Key Bundles
-// ---------------------------------------------------------------------------
-
-func (s *RelayStore) StoreKeys(guildID, recipientPub string, keys []protocol.SealedKeyEntry) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.keys[guildID] == nil {
-		s.keys[guildID] = make(map[string][]protocol.SealedKeyEntry)
-	}
-	s.keys[guildID][recipientPub] = keys
-}
-
-func (s *RelayStore) GetKeys(guildID, recipientPub string) []protocol.SealedKeyEntry {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	keys := s.keys[guildID][recipientPub]
-	out := make([]protocol.SealedKeyEntry, len(keys))
-	copy(out, keys)
-	return out
-}
-
-// RemoveKeys removes all key bundles for a specific member in a guild
-// (used during kick).
-func (s *RelayStore) RemoveKeys(guildID, pubKey string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.keys[guildID]; m != nil {
-		delete(m, pubKey)
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -248,4 +225,81 @@ func (s *RelayStore) SetGuildMemberAvatar(guildID, memberPub, encryptedAvatarB64
 
 func (s *RelayStore) GetGuildMemberAvatars(guildID string) ([]GuildMemberAvatar, error) {
 	return nil, nil
+}
+
+// --- State Blobs (in-memory) ---
+
+func (s *RelayStore) SetStateBlob(guildID string, epoch int, encryptedBlobB64 string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stateBlobs[guildID] = stateBlob{epoch: epoch, encryptedBlobB64: encryptedBlobB64}
+	return nil
+}
+
+func (s *RelayStore) GetStateBlob(guildID string) (int, string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, ok := s.stateBlobs[guildID]
+	if !ok {
+		return 0, "", fmt.Errorf("no state blob for guild %s", guildID)
+	}
+	return b.epoch, b.encryptedBlobB64, nil
+}
+
+// --- Sealed Keys V2 (in-memory) ---
+
+func (s *RelayStore) StoreKeysV2(guildID string, keys []protocol.SealedKeyV2) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keysV2[guildID] == nil {
+		s.keysV2[guildID] = make(map[string][]protocol.SealedKeyV2)
+	}
+	for _, k := range keys {
+		// Append new epoch keys; replace existing keys for the same epoch.
+		existing := s.keysV2[guildID][k.RecipientHash]
+		replaced := false
+		for i, e := range existing {
+			if e.Epoch == k.Epoch {
+				existing[i] = k
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			existing = append(existing, k)
+		}
+		s.keysV2[guildID][k.RecipientHash] = existing
+	}
+	return nil
+}
+
+func (s *RelayStore) GetKeysV2(guildID, recipientHash string) ([]protocol.SealedKeyV2, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if m := s.keysV2[guildID]; m != nil {
+		keys := m[recipientHash]
+		out := make([]protocol.SealedKeyV2, len(keys))
+		copy(out, keys)
+		return out, nil
+	}
+	return nil, nil
+}
+
+// --- User Guilds Blob (in-memory) ---
+
+func (s *RelayStore) SetUserGuildsBlob(pubKeyHash, encryptedBlobB64 string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.guildsBlobs[pubKeyHash] = encryptedBlobB64
+	return nil
+}
+
+func (s *RelayStore) GetUserGuildsBlob(pubKeyHash string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	blob, ok := s.guildsBlobs[pubKeyHash]
+	if !ok {
+		return "", fmt.Errorf("no guilds blob for user")
+	}
+	return blob, nil
 }

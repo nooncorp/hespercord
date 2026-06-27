@@ -36,18 +36,30 @@ CREATE TABLE IF NOT EXISTS guilds (
 	owner_pub TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS guild_members (
-	guild_id TEXT NOT NULL,
-	pub_key  TEXT NOT NULL,
-	PRIMARY KEY (guild_id, pub_key)
+CREATE TABLE IF NOT EXISTS guild_roots (
+	guild_id    TEXT PRIMARY KEY,
+	member_root BLOB NOT NULL,
+	epoch       INTEGER NOT NULL DEFAULT 1
 );
 
-CREATE TABLE IF NOT EXISTS sealed_keys (
-	guild_id      TEXT NOT NULL,
-	recipient_pub TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS guild_state_blobs (
+	guild_id           TEXT PRIMARY KEY,
+	epoch              INTEGER NOT NULL,
+	encrypted_blob_b64 TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sealed_keys_v2 (
+	guild_id       TEXT NOT NULL,
+	recipient_hash TEXT NOT NULL,
 	sealed_key_b64 TEXT NOT NULL,
-	sealer_pub    TEXT NOT NULL,
-	PRIMARY KEY (guild_id, recipient_pub)
+	sealer_pub     TEXT NOT NULL DEFAULT '',
+	epoch          INTEGER NOT NULL,
+	PRIMARY KEY (guild_id, recipient_hash, epoch)
+);
+
+CREATE TABLE IF NOT EXISTS user_guilds_blobs (
+	pub_key_hash       TEXT PRIMARY KEY,
+	encrypted_blob_b64 TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -191,39 +203,6 @@ func (d *DB) RegisterUser(name, pubKey string) *protocol.User {
 // UserExists implements Storage.
 func (d *DB) UserExists(pubKey string) bool {
 	return d.UserExistsByPubKey(pubKey)
-}
-
-// --- Sealed Keys ---
-
-func (d *DB) StoreKeys(guildID, recipientPub string, keys []protocol.SealedKeyEntry) {
-	for _, k := range keys {
-		d.db.Exec(
-			`INSERT OR REPLACE INTO sealed_keys (guild_id, recipient_pub, sealed_key_b64, sealer_pub)
-			 VALUES (?, ?, ?, ?)`,
-			guildID, recipientPub, k.SealedKeyB64, k.SealerPub,
-		)
-	}
-}
-
-func (d *DB) GetKeys(guildID, recipientPub string) []protocol.SealedKeyEntry {
-	rows, err := d.db.Query(
-		`SELECT sealed_key_b64, sealer_pub FROM sealed_keys WHERE guild_id = ? AND recipient_pub = ?`,
-		guildID, recipientPub)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	var out []protocol.SealedKeyEntry
-	for rows.Next() {
-		var e protocol.SealedKeyEntry
-		rows.Scan(&e.SealedKeyB64, &e.SealerPub)
-		out = append(out, e)
-	}
-	return out
-}
-
-func (d *DB) RemoveKeys(guildID, pubKey string) {
-	d.db.Exec(`DELETE FROM sealed_keys WHERE guild_id = ? AND recipient_pub = ?`, guildID, pubKey)
 }
 
 // --- Messages ---
@@ -410,6 +389,59 @@ func (d *DB) ListDMConversations(pubKey string) []string {
 	return out
 }
 
+// --- State Blobs ---
+
+func (d *DB) SetStateBlob(guildID string, epoch int, encryptedBlobB64 string) error {
+	_, err := d.db.Exec(
+		`INSERT OR REPLACE INTO guild_state_blobs (guild_id, epoch, encrypted_blob_b64) VALUES (?, ?, ?)`,
+		guildID, epoch, encryptedBlobB64)
+	return err
+}
+
+func (d *DB) GetStateBlob(guildID string) (int, string, error) {
+	var epoch int
+	var blob string
+	err := d.db.QueryRow(
+		`SELECT epoch, encrypted_blob_b64 FROM guild_state_blobs WHERE guild_id = ?`, guildID).Scan(&epoch, &blob)
+	if err != nil {
+		return 0, "", err
+	}
+	return epoch, blob, nil
+}
+
+// --- Sealed Keys V2 (Poseidon-hashed recipients) ---
+
+func (d *DB) StoreKeysV2(guildID string, keys []protocol.SealedKeyV2) error {
+	for _, k := range keys {
+		_, err := d.db.Exec(
+			`INSERT OR REPLACE INTO sealed_keys_v2 (guild_id, recipient_hash, sealed_key_b64, sealer_pub, epoch) VALUES (?, ?, ?, ?, ?)`,
+			guildID, k.RecipientHash, k.SealedKeyB64, k.SealerPub, k.Epoch)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) GetKeysV2(guildID, recipientHash string) ([]protocol.SealedKeyV2, error) {
+	rows, err := d.db.Query(
+		`SELECT recipient_hash, sealed_key_b64, sealer_pub, epoch FROM sealed_keys_v2 WHERE guild_id = ? AND recipient_hash = ?`,
+		guildID, recipientHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.SealedKeyV2
+	for rows.Next() {
+		var k protocol.SealedKeyV2
+		if err := rows.Scan(&k.RecipientHash, &k.SealedKeyB64, &k.SealerPub, &k.Epoch); err != nil {
+			return out, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
 // --- Guild member avatars (encrypted per-guild) ---
 
 func (d *DB) SetGuildMemberAvatar(guildID, memberPub, encryptedAvatarB64 string) error {
@@ -436,4 +468,23 @@ func (d *DB) GetGuildMemberAvatars(guildID string) ([]GuildMemberAvatar, error) 
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// --- User Guilds Blob ---
+
+func (d *DB) SetUserGuildsBlob(pubKeyHash, encryptedBlobB64 string) error {
+	_, err := d.db.Exec(
+		`INSERT OR REPLACE INTO user_guilds_blobs (pub_key_hash, encrypted_blob_b64) VALUES (?, ?)`,
+		pubKeyHash, encryptedBlobB64)
+	return err
+}
+
+func (d *DB) GetUserGuildsBlob(pubKeyHash string) (string, error) {
+	var blob string
+	err := d.db.QueryRow(
+		`SELECT encrypted_blob_b64 FROM user_guilds_blobs WHERE pub_key_hash = ?`, pubKeyHash).Scan(&blob)
+	if err != nil {
+		return "", err
+	}
+	return blob, nil
 }

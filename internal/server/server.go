@@ -1,12 +1,16 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/anthropic/angelcord/internal/guild"
+	"github.com/anthropic/angelcord/internal/merkle"
 	"github.com/anthropic/angelcord/internal/protocol"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -36,18 +40,22 @@ func NewRouter(gs guild.GuildState, store Storage, ws ...*WSHub) http.Handler {
 			r.Get("/users", h.listUsers)
 
 			r.Post("/guilds", h.createGuild)
-			r.Get("/guilds", h.listGuilds)
 			r.Get("/guilds/{guildID}", h.getGuild)
 
 			r.Post("/guilds/{guildID}/invite", h.invite)
 			r.Delete("/guilds/{guildID}/members/{pubkey}", h.kick)
-			r.Get("/guilds/{guildID}/members", h.listMembers)
 
-			r.Post("/guilds/{guildID}/keys", h.uploadKeys)
-			r.Get("/guilds/{guildID}/keys", h.getKeys)
+			// Encrypted state + Poseidon Merkle proof endpoints (Phase 2+).
+			r.Post("/guilds/{guildID}/state", h.updateState)
+			r.Get("/guilds/{guildID}/state", h.getState)
+			r.Get("/guilds/{guildID}/keys-v2", h.getKeysV2)
 
 			r.Post("/guilds/{guildID}/avatars", h.uploadAvatar)
 			r.Get("/guilds/{guildID}/avatars", h.getAvatars)
+
+			// User guilds blob (encrypted guild list).
+			r.Put("/me/guilds-blob", h.putGuildsBlob)
+			r.Get("/me/guilds-blob", h.getGuildsBlob)
 
 			r.Post("/guilds/{guildID}/messages", h.sendMessage)
 			r.Get("/guilds/{guildID}/messages", h.getMessages)
@@ -72,9 +80,6 @@ type Storage interface {
 	RegisterUser(name, pubKey string) *protocol.User
 	UserExists(pubKey string) bool
 	ListUsers() []protocol.User
-	StoreKeys(guildID, recipientPub string, keys []protocol.SealedKeyEntry)
-	GetKeys(guildID, recipientPub string) []protocol.SealedKeyEntry
-	RemoveKeys(guildID, pubKey string)
 	StoreMessage(guildID, ciphertextB64 string) (*protocol.MessageEnvelope, error)
 	ListMessages(guildID string, after time.Time) []protocol.MessageEnvelope
 	StoreDMMessage(senderPub, recipientPub, ciphertextB64 string, messageType int) (*protocol.DMMessage, error)
@@ -86,6 +91,18 @@ type Storage interface {
 
 	SetGuildMemberAvatar(guildID, memberPub, encryptedAvatarB64 string) error
 	GetGuildMemberAvatars(guildID string) ([]GuildMemberAvatar, error)
+
+	// Encrypted state blob (opaque to server).
+	SetStateBlob(guildID string, epoch int, encryptedBlobB64 string) error
+	GetStateBlob(guildID string) (epoch int, encryptedBlobB64 string, err error)
+
+	// Sealed keys v2 (Poseidon-hashed recipient).
+	StoreKeysV2(guildID string, keys []protocol.SealedKeyV2) error
+	GetKeysV2(guildID, recipientHash string) ([]protocol.SealedKeyV2, error)
+
+	// User guilds blob (encrypted, opaque).
+	SetUserGuildsBlob(pubKeyHash, encryptedBlobB64 string) error
+	GetUserGuildsBlob(pubKeyHash string) (string, error)
 }
 
 type GuildMemberAvatar struct {
@@ -115,6 +132,71 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 func decodeBody(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	return json.NewDecoder(r.Body).Decode(dst)
+}
+
+// ---------------------------------------------------------------------------
+// Dual-mode membership verification
+// ---------------------------------------------------------------------------
+
+// checkMembership verifies guild membership via Poseidon Merkle proof.
+// Proof is required — no legacy fallback.
+func (h *handlers) checkMembership(guildID, pubKey string, r *http.Request) bool {
+	proofB64 := r.Header.Get("X-Membership-Proof")
+	if proofB64 == "" {
+		return false
+	}
+	proofJSON, err := base64.StdEncoding.DecodeString(proofB64)
+	if err != nil {
+		return false
+	}
+	var proof merkle.MembershipProof
+	if err := json.Unmarshal(proofJSON, &proof); err != nil {
+		return false
+	}
+	if proof.MemberPub != pubKey {
+		return false
+	}
+	if proof.GuildID != guildID {
+		return false
+	}
+	rootBytes, epoch, err := h.gs.GetMemberRoot(guildID)
+	if err != nil || rootBytes == nil {
+		return false
+	}
+	if proof.Epoch != epoch {
+		return false
+	}
+	root := merkle.RootFromBytes(rootBytes)
+	ok, err := merkle.Verify(&proof, root)
+	return err == nil && ok
+}
+
+// verifyProofFromJSON verifies a proof embedded as json.RawMessage (used in
+// the update-state request body where the proof is inline, not in a header).
+func (h *handlers) verifyProofFromJSON(guildID string, proofJSON json.RawMessage) (*merkle.MembershipProof, error) {
+	var proof merkle.MembershipProof
+	if err := json.Unmarshal(proofJSON, &proof); err != nil {
+		return nil, fmt.Errorf("invalid proof: %w", err)
+	}
+	if proof.GuildID != guildID {
+		return nil, fmt.Errorf("proof guild_id mismatch")
+	}
+	rootBytes, epoch, err := h.gs.GetMemberRoot(guildID)
+	if err != nil || rootBytes == nil {
+		return nil, fmt.Errorf("no Merkle root for guild")
+	}
+	if proof.Epoch != epoch {
+		return nil, fmt.Errorf("epoch mismatch: proof=%d, current=%d", proof.Epoch, epoch)
+	}
+	root := merkle.RootFromBytes(rootBytes)
+	ok, err := merkle.Verify(&proof, root)
+	if err != nil {
+		return nil, fmt.Errorf("proof verification error: %w", err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("invalid proof")
+	}
+	return &proof, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -167,26 +249,11 @@ func (h *handlers) createGuild(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, guildInfoToResponse(info))
 }
 
-func (h *handlers) listGuilds(w http.ResponseWriter, r *http.Request) {
-	pubKey := getPubKeyB64(r)
-	infos, err := h.gs.ListGuildsForUser(pubKey)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	out := make([]protocol.GuildResponse, len(infos))
-	for i, info := range infos {
-		out[i] = guildInfoToResponse(&info)
-	}
-	writeJSON(w, http.StatusOK, out)
-}
-
 func (h *handlers) getGuild(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 	pubKey := getPubKeyB64(r)
 
-	isMember, _ := h.gs.IsMember(guildID, pubKey)
-	if !isMember {
+	if !h.checkMembership(guildID, pubKey, r) {
 		writeErr(w, http.StatusForbidden, "not a member of this guild")
 		return
 	}
@@ -204,7 +271,6 @@ func guildInfoToResponse(info *guild.GuildInfo) protocol.GuildResponse {
 		ID:       info.ID,
 		Name:     info.Name,
 		OwnerPub: info.OwnerPubKey,
-		Members:  info.Members,
 	}
 }
 
@@ -216,8 +282,7 @@ func (h *handlers) invite(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 	inviterPub := getPubKeyB64(r)
 
-	isMember, _ := h.gs.IsMember(guildID, inviterPub)
-	if !isMember {
+	if !h.checkMembership(guildID, inviterPub, r) {
 		writeErr(w, http.StatusForbidden, "not a member of this guild")
 		return
 	}
@@ -232,15 +297,8 @@ func (h *handlers) invite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.gs.AddMember(guildID, req.InviteePubKey); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	if len(req.SealedKeys) > 0 {
-		h.store.StoreKeys(guildID, req.InviteePubKey, req.SealedKeys)
-	}
-
+	// Membership is now recorded solely in encrypted state (via updateState).
+	// Send WS notification to the invitee so they know to sync.
 	if h.ws != nil {
 		h.ws.BroadcastMemberEvent(guildID, "member_joined", req.InviteePubKey)
 		info, _ := h.gs.GetGuild(guildID)
@@ -257,22 +315,22 @@ func (h *handlers) invite(w http.ResponseWriter, r *http.Request) {
 
 func (h *handlers) kick(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
-	targetPub := urlSafeToStdB64(chi.URLParam(r, "pubkey"))
 	kickerPub := getPubKeyB64(r)
 
-	isMember, _ := h.gs.IsMember(guildID, kickerPub)
-	if !isMember {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
+	// Permission check: verify caller is the guild owner.
+	info, err := h.gs.GetGuild(guildID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "guild not found")
+		return
+	}
+	if kickerPub != info.OwnerPubKey {
+		writeErr(w, http.StatusForbidden, "only the guild owner can kick members")
 		return
 	}
 
-	if err := h.gs.RemoveMember(guildID, targetPub); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	h.store.RemoveKeys(guildID, targetPub)
-
+	// Actual membership removal happens via updateState with the kicked
+	// member removed from the Merkle tree. This endpoint is just a
+	// permission check.
 	writeJSON(w, http.StatusOK, map[string]string{"status": "kicked"})
 }
 
@@ -281,75 +339,11 @@ func urlSafeToStdB64(s string) string {
 	return r.Replace(s)
 }
 
-func (h *handlers) listMembers(w http.ResponseWriter, r *http.Request) {
-	guildID := chi.URLParam(r, "guildID")
-	pubKey := getPubKeyB64(r)
-
-	isMember, _ := h.gs.IsMember(guildID, pubKey)
-	if !isMember {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
-		return
-	}
-
-	members, err := h.gs.ListMembers(guildID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, members)
-}
-
-// ---------------------------------------------------------------------------
-// Guild Key Bundles
-// ---------------------------------------------------------------------------
-
-func (h *handlers) uploadKeys(w http.ResponseWriter, r *http.Request) {
-	guildID := chi.URLParam(r, "guildID")
-	uploaderPub := getPubKeyB64(r)
-
-	isMember, _ := h.gs.IsMember(guildID, uploaderPub)
-	if !isMember {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
-		return
-	}
-
-	var req protocol.UploadKeysRequest
-	if err := decodeBody(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	for _, bundle := range req.Bundles {
-		h.store.StoreKeys(guildID, bundle.RecipientPub, bundle.Keys)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-func (h *handlers) getKeys(w http.ResponseWriter, r *http.Request) {
-	guildID := chi.URLParam(r, "guildID")
-	requesterPub := getPubKeyB64(r)
-
-	isMember, _ := h.gs.IsMember(guildID, requesterPub)
-	if !isMember {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
-		return
-	}
-
-	keys := h.store.GetKeys(guildID, requesterPub)
-	writeJSON(w, http.StatusOK, protocol.KeyBundle{
-		GuildID:      guildID,
-		RecipientPub: requesterPub,
-		Keys:         keys,
-	})
-}
-
 func (h *handlers) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 	memberPub := getPubKeyB64(r)
 
-	isMember, _ := h.gs.IsMember(guildID, memberPub)
-	if !isMember {
+	if !h.checkMembership(guildID, memberPub, r) {
 		writeErr(w, http.StatusForbidden, "not a member of this guild")
 		return
 	}
@@ -373,8 +367,7 @@ func (h *handlers) getAvatars(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 	requesterPub := getPubKeyB64(r)
 
-	isMember, _ := h.gs.IsMember(guildID, requesterPub)
-	if !isMember {
+	if !h.checkMembership(guildID, requesterPub, r) {
 		writeErr(w, http.StatusForbidden, "not a member of this guild")
 		return
 	}
@@ -395,8 +388,7 @@ func (h *handlers) sendMessage(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 	senderPub := getPubKeyB64(r)
 
-	isMember, _ := h.gs.IsMember(guildID, senderPub)
-	if !isMember {
+	if !h.checkMembership(guildID, senderPub, r) {
 		writeErr(w, http.StatusForbidden, "not a member of this guild")
 		return
 	}
@@ -422,8 +414,7 @@ func (h *handlers) getMessages(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 	requesterPub := getPubKeyB64(r)
 
-	isMember, _ := h.gs.IsMember(guildID, requesterPub)
-	if !isMember {
+	if !h.checkMembership(guildID, requesterPub, r) {
 		writeErr(w, http.StatusForbidden, "not a member of this guild")
 		return
 	}
@@ -435,6 +426,195 @@ func (h *handlers) getMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, h.store.ListMessages(guildID, after))
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Guild State (Phase 2+)
+// ---------------------------------------------------------------------------
+
+// updateState handles POST /api/guilds/{guildID}/state
+// This is the core privacy-preserving endpoint: the client sends:
+//   - A new Poseidon Merkle root
+//   - A new encrypted state blob
+//   - Sealed keys for members (with hashed recipients)
+//   - A proof of the sender's membership against the current root
+//
+// For the first state upload (guild has no root yet), the guild owner
+// can set the initial root without a proof.
+func (h *handlers) updateState(w http.ResponseWriter, r *http.Request) {
+	guildID := chi.URLParam(r, "guildID")
+	senderPub := getPubKeyB64(r)
+
+	var req protocol.UpdateStateRequest
+	if err := decodeBody(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	// Parse the new root.
+	newRoot := new(big.Int)
+	if _, ok := newRoot.SetString(req.NewRootHex, 16); !ok {
+		writeErr(w, http.StatusBadRequest, "invalid new_root_hex")
+		return
+	}
+
+	// Check current state.
+	currentRootBytes, currentEpoch, _ := h.gs.GetMemberRoot(guildID)
+
+	if currentRootBytes == nil {
+		// First state upload — only the guild owner can initialize.
+		guildInfo, err := h.gs.GetGuild(guildID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "guild not found")
+			return
+		}
+		if senderPub != guildInfo.OwnerPubKey {
+			writeErr(w, http.StatusForbidden, "only the guild owner can initialize state")
+			return
+		}
+		if req.NewEpoch != 1 {
+			writeErr(w, http.StatusBadRequest, "initial epoch must be 1")
+			return
+		}
+	} else {
+		// Subsequent update — verify proof against current root.
+		if req.Proof == nil {
+			writeErr(w, http.StatusBadRequest, "proof required for state update")
+			return
+		}
+		proof, err := h.verifyProofFromJSON(guildID, req.Proof)
+		if err != nil {
+			writeErr(w, http.StatusForbidden, fmt.Sprintf("proof verification failed: %v", err))
+			return
+		}
+		if proof.MemberPub != senderPub {
+			writeErr(w, http.StatusForbidden, "proof member_pub does not match authenticated user")
+			return
+		}
+
+		// Optimistic concurrency: epoch must be current + 1.
+		if req.NewEpoch != currentEpoch+1 {
+			writeErr(w, http.StatusConflict, fmt.Sprintf("epoch conflict: expected %d, got %d", currentEpoch+1, req.NewEpoch))
+			return
+		}
+	}
+
+	// Store the new root, state blob, and sealed keys atomically.
+	rootBytes := newRoot.Bytes()
+	if len(rootBytes) < 32 {
+		padded := make([]byte, 32)
+		copy(padded[32-len(rootBytes):], rootBytes)
+		rootBytes = padded
+	}
+
+	if err := h.gs.SetMemberRoot(guildID, rootBytes, req.NewEpoch); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := h.store.SetStateBlob(guildID, req.NewEpoch, req.EncryptedBlobB64); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(req.SealedKeys) > 0 {
+		if err := h.store.StoreKeysV2(guildID, req.SealedKeys); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	// Broadcast epoch change to all guild subscribers.
+	if h.ws != nil {
+		h.ws.BroadcastEpochChanged(guildID, req.NewEpoch)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"epoch":  req.NewEpoch,
+	})
+}
+
+// getState handles GET /api/guilds/{guildID}/state
+// Returns the encrypted state blob and current Merkle root.
+// No membership check — the blob is encrypted and useless without the guild key.
+func (h *handlers) getState(w http.ResponseWriter, r *http.Request) {
+	guildID := chi.URLParam(r, "guildID")
+
+	rootBytes, epoch, err := h.gs.GetMemberRoot(guildID)
+	if err != nil || rootBytes == nil {
+		writeErr(w, http.StatusNotFound, "no guild state available")
+		return
+	}
+	root := merkle.RootFromBytes(rootBytes)
+
+	_, blobB64, err := h.store.GetStateBlob(guildID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no state blob available")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, protocol.GuildStateResponse{
+		GuildID:          guildID,
+		Epoch:            epoch,
+		RootHex:          fmt.Sprintf("%x", root),
+		EncryptedBlobB64: blobB64,
+	})
+}
+
+// getKeysV2 handles GET /api/guilds/{guildID}/keys-v2?hash=<recipient_hash>
+// Returns sealed keys looked up by Poseidon hash. No membership check — the
+// hash itself is only computable by the actual member, and the sealed keys
+// are encrypted and useless without the recipient's private key.
+func (h *handlers) getKeysV2(w http.ResponseWriter, r *http.Request) {
+	guildID := chi.URLParam(r, "guildID")
+	pubKey := getPubKeyB64(r)
+
+	recipientHash := r.URL.Query().Get("hash")
+	if recipientHash == "" {
+		// Compute the hash for the requester.
+		leaf, err := merkle.LeafHash(guildID, pubKey)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to compute recipient hash")
+			return
+		}
+		recipientHash = fmt.Sprintf("%x", leaf)
+	}
+
+	keys, err := h.store.GetKeysV2(guildID, recipientHash)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+// ---------------------------------------------------------------------------
+// User Guilds Blob
+// ---------------------------------------------------------------------------
+
+func (h *handlers) putGuildsBlob(w http.ResponseWriter, r *http.Request) {
+	pubKey := getPubKeyB64(r)
+	var req struct {
+		EncryptedBlobB64 string `json:"encrypted_blob_b64"`
+	}
+	if err := decodeBody(r, &req); err != nil || req.EncryptedBlobB64 == "" {
+		writeErr(w, http.StatusBadRequest, "encrypted_blob_b64 required")
+		return
+	}
+	if err := h.store.SetUserGuildsBlob(pubKey, req.EncryptedBlobB64); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *handlers) getGuildsBlob(w http.ResponseWriter, r *http.Request) {
+	pubKey := getPubKeyB64(r)
+	blob, err := h.store.GetUserGuildsBlob(pubKey)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "no guilds blob")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"encrypted_blob_b64": blob})
 }
 
 // ---------------------------------------------------------------------------

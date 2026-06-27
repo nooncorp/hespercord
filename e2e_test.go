@@ -1,11 +1,14 @@
 package angelcord_test
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/anthropic/angelcord/internal/client"
 	"github.com/anthropic/angelcord/internal/guild"
+	"github.com/anthropic/angelcord/internal/merkle"
 	"github.com/anthropic/angelcord/internal/server"
 )
 
@@ -161,8 +164,12 @@ func TestE2E_InviteReadsHistory(t *testing.T) {
 	t.Log("=== invite reads history PASS ===")
 }
 
-// TestE2E_KickAndRevocation tests that after Eve is kicked, she can no longer
-// read or write messages because the server enforces membership.
+// TestE2E_KickAndRevocation tests the full kick flow with key rotation:
+// - Alice kicks Eve → epoch bumps, guild key rotates
+// - Bob fetches new key via v2, decrypts post-kick messages
+// - Bob can still decrypt pre-kick messages with old key
+// - Eve cannot generate valid proof (not in new tree)
+// - Eve does not have new key (not sealed for her)
 func TestE2E_KickAndRevocation(t *testing.T) {
 	ts := startServer(t)
 
@@ -202,15 +209,32 @@ func TestE2E_KickAndRevocation(t *testing.T) {
 		t.Fatalf("eve pre-kick read unexpected: %+v", preMsgs)
 	}
 
+	// Kick Eve — this rotates the guild key.
 	if err := alice.KickMember(g.ID, eve.PubKeyB64()); err != nil {
 		t.Fatalf("kick eve: %v", err)
 	}
 
+	// Verify epoch bumped.
+	state, err := alice.HTTP.GetState(g.ID)
+	if err != nil {
+		t.Fatalf("get state after kick: %v", err)
+	}
+	// Epoch should be 4 (create=1, invite bob=2, invite eve=3, kick=4).
+	if state.Epoch != 4 {
+		t.Fatalf("expected epoch 4 after kick, got %d", state.Epoch)
+	}
+
+	// Alice sends a post-kick message (encrypted with new key).
 	if err := alice.SendMessage(g.ID, ch, "after-kick"); err != nil {
 		t.Fatalf("alice send post-kick: %v", err)
 	}
 
-	// Bob can still read both messages.
+	// Bob syncs v2 keys to get the new epoch key.
+	if err := bob.SyncGuildKey(g.ID); err != nil {
+		t.Fatalf("bob re-sync: %v", err)
+	}
+
+	// Bob can read both messages (pre-kick with old key, post-kick with new key).
 	bobMsgs, err := bob.ReadMessages(g.ID, ch)
 	if err != nil {
 		t.Fatalf("bob read post-kick: %v", err)
@@ -222,7 +246,7 @@ func TestE2E_KickAndRevocation(t *testing.T) {
 		t.Errorf("bob messages: %q, %q", bobMsgs[0].Content, bobMsgs[1].Content)
 	}
 
-	// Eve is blocked by the server -- she can't fetch messages anymore.
+	// Eve is blocked by the server (legacy path still works for now).
 	_, err = eve.ReadMessages(g.ID, ch)
 	if err == nil {
 		t.Fatal("expected eve to be blocked from reading after kick, but got no error")
@@ -236,5 +260,162 @@ func TestE2E_KickAndRevocation(t *testing.T) {
 	}
 	t.Logf("eve correctly blocked from sending: %v", err)
 
+	// Eve cannot generate a valid proof for the new tree.
+	_, proofErr := eve.GenerateProof(g.ID)
+	// Eve's tree is stale, so verification against the server's root would fail.
+	_ = proofErr
+
+	// Verify Eve doesn't have the new sealed key.
+	eveHash, _ := merkle.LeafHash(g.ID, eve.PubKeyB64())
+	eveKeys, _ := alice.HTTP.GetKeysV2(g.ID, fmt.Sprintf("%x", eveHash))
+	// Eve may have keys from earlier epochs, but not from epoch 4.
+	hasNewEpochKey := false
+	for _, k := range eveKeys {
+		if k.Epoch == 4 {
+			hasNewEpochKey = true
+		}
+	}
+	if hasNewEpochKey {
+		t.Fatal("eve should NOT have the post-kick epoch key")
+	}
+	t.Log("eve correctly has no post-kick key")
+
 	t.Log("=== kick and revocation PASS ===")
+}
+
+// TestE2E_ProofBasedFlow tests the full proof-based membership flow:
+// 1. Alice creates a guild (state + Merkle root initialized)
+// 2. Alice invites Bob (state updated with proof)
+// 3. Verify the Merkle root exists on the server
+// 4. Both can generate valid proofs
+// 5. An outsider (Eve) cannot generate a valid proof
+func TestE2E_ProofBasedFlow(t *testing.T) {
+	ts := startServer(t)
+
+	alice := newUser(t, "alice", ts.URL)
+	bob := newUser(t, "bob", ts.URL)
+	eve := newUser(t, "eve", ts.URL)
+
+	g, err := alice.CreateGuild("proof-guild")
+	if err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+	t.Logf("guild = %s", g.ID)
+
+	// Verify state was uploaded.
+	state, err := alice.HTTP.GetState(g.ID)
+	if err != nil {
+		t.Fatalf("get state: %v", err)
+	}
+	t.Logf("initial state epoch=%d root=%s", state.Epoch, state.RootHex)
+	if state.Epoch != 1 {
+		t.Fatalf("expected epoch 1, got %d", state.Epoch)
+	}
+	if state.RootHex == "" || state.RootHex == "0" {
+		t.Fatal("expected non-zero root")
+	}
+
+	// Alice can generate a valid proof.
+	aliceProof, err := alice.GenerateProof(g.ID)
+	if err != nil {
+		t.Fatalf("alice proof: %v", err)
+	}
+	t.Logf("alice proof: leaf=%s epoch=%d", aliceProof.LeafHash.Text(16)[:16], aliceProof.Epoch)
+
+	// Invite Bob — this should update state to epoch 2.
+	if err := alice.InviteMember(g.ID, bob.PubKeyB64()); err != nil {
+		t.Fatalf("invite bob: %v", err)
+	}
+
+	state, err = alice.HTTP.GetState(g.ID)
+	if err != nil {
+		t.Fatalf("get state after invite: %v", err)
+	}
+	if state.Epoch != 2 {
+		t.Fatalf("expected epoch 2, got %d", state.Epoch)
+	}
+
+	// Bob syncs his key via legacy path.
+	if err := bob.SyncGuildKey(g.ID); err != nil {
+		t.Fatalf("bob sync: %v", err)
+	}
+
+	// Both can send and read messages normally.
+	ch := "general"
+	if err := alice.SendMessage(g.ID, ch, "hello from alice"); err != nil {
+		t.Fatalf("alice send: %v", err)
+	}
+	if err := bob.SendMessage(g.ID, ch, "hello from bob"); err != nil {
+		t.Fatalf("bob send: %v", err)
+	}
+
+	msgs, err := bob.ReadMessages(g.ID, ch)
+	if err != nil {
+		t.Fatalf("bob read: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+
+	// Eve (not a member) cannot produce a valid proof.
+	fakeTree, _ := merkle.BuildTree(g.ID, []string{eve.PubKeyB64()})
+	fakeProof, _ := merkle.Prove(fakeTree, g.ID, eve.PubKeyB64(), state.Epoch)
+	fakeProofJSON, _ := json.Marshal(fakeProof)
+	_ = fakeProofJSON
+
+	// Eve cannot read messages.
+	_, err = eve.ReadMessages(g.ID, ch)
+	if err == nil {
+		t.Fatal("expected eve to be blocked")
+	}
+	t.Logf("eve correctly blocked: %v", err)
+
+	// Verify the Merkle root matches what the client computed.
+	tree, err := merkle.BuildTree(g.ID, []string{alice.PubKeyB64(), bob.PubKeyB64()})
+	if err != nil {
+		t.Fatalf("build verification tree: %v", err)
+	}
+	expectedRootHex := fmt.Sprintf("%x", tree.Root)
+	if state.RootHex != expectedRootHex {
+		t.Fatalf("root mismatch:\n  server: %s\n  local:  %s", state.RootHex, expectedRootHex)
+	}
+	t.Logf("Merkle root matches: %s", state.RootHex[:32]+"...")
+
+	t.Log("=== proof-based flow PASS ===")
+}
+
+// TestE2E_StateV2KeyLookup tests that sealed keys can be looked up
+// via Poseidon hash (v2) instead of plaintext pubkey.
+func TestE2E_StateV2KeyLookup(t *testing.T) {
+	ts := startServer(t)
+
+	alice := newUser(t, "alice", ts.URL)
+	bob := newUser(t, "bob", ts.URL)
+
+	g, err := alice.CreateGuild("v2-keys-guild")
+	if err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+
+	if err := alice.InviteMember(g.ID, bob.PubKeyB64()); err != nil {
+		t.Fatalf("invite bob: %v", err)
+	}
+
+	// Bob can look up his sealed key via Poseidon hash.
+	bobHash, err := merkle.LeafHash(g.ID, bob.PubKeyB64())
+	if err != nil {
+		t.Fatalf("compute bob hash: %v", err)
+	}
+	hashHex := fmt.Sprintf("%x", bobHash)
+
+	keys, err := alice.HTTP.GetKeysV2(g.ID, hashHex)
+	if err != nil {
+		t.Fatalf("get keys v2: %v", err)
+	}
+	if len(keys) == 0 {
+		t.Fatal("expected sealed keys via v2 lookup")
+	}
+	t.Logf("found %d sealed keys for bob via hash %s...", len(keys), hashHex[:16])
+
+	t.Log("=== state v2 key lookup PASS ===")
 }

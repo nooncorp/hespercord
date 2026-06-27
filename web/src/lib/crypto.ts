@@ -131,6 +131,12 @@ export async function decryptPrivateKey(
   return new Uint8Array(pt)
 }
 
+/** Derive a deterministic symmetric key from ECDH with self. */
+export function selfECDHKey(xPriv: Uint8Array, xPub: Uint8Array): Uint8Array {
+  const shared = x25519.getSharedSecret(xPriv, xPub)
+  return sha256(shared)
+}
+
 export function toBase64(bytes: Uint8Array): string {
   let binary = ''
   for (const b of bytes) binary += String.fromCharCode(b)

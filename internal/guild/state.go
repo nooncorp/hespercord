@@ -8,19 +8,21 @@ type GuildInfo struct {
 	ID          string
 	Name        string
 	OwnerPubKey string
-	Members     []string // Ed25519 public keys (base64)
 }
 
 // GuildState is the interface for guild governance data.
-// PoC: in-memory implementation (MemoryGuildState).
-// Future: backed by Solana on-chain program accounts.
+// Members are tracked solely via the Poseidon Merkle root — the server
+// cannot enumerate guild members.
 type GuildState interface {
 	CreateGuild(name, ownerPubKey string) (guildID string, err error)
 	GetGuild(id string) (*GuildInfo, error)
-	ListGuildsForUser(pubKey string) ([]GuildInfo, error)
+	SetMemberRoot(guildID string, root []byte, epoch int) error
+	GetMemberRoot(guildID string) (root []byte, epoch int, err error)
+}
 
-	AddMember(guildID, pubKey string) error
-	RemoveMember(guildID, pubKey string) error
-	IsMember(guildID, pubKey string) (bool, error)
-	ListMembers(guildID string) ([]string, error) // returns pubkeys
+// GuildRoot holds the Poseidon Merkle root and epoch for a guild.
+type GuildRoot struct {
+	GuildID string
+	Root    []byte // 32 bytes
+	Epoch   int
 }

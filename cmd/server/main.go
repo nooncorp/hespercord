@@ -27,6 +27,7 @@ func main() {
 
 	gs := guild.NewSQLiteGuildState(db.RawDB())
 	wsHub := server.NewWSHub()
+	wsHub.SetGuildState(gs)
 
 	apiRouter := server.NewRouter(gs, db, wsHub)
 

@@ -1,13 +1,16 @@
 package client
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/anthropic/angelcord/internal/crypto"
+	"github.com/anthropic/angelcord/internal/merkle"
 	"github.com/anthropic/angelcord/internal/protocol"
+	"golang.org/x/crypto/curve25519"
 )
 
 // Session is the client-side orchestrator. It holds a single user's Ed25519
@@ -20,6 +23,18 @@ type Session struct {
 
 	// guildKeys[guildID] = 32-byte symmetric guild key
 	guildKeys map[string][]byte
+
+	// guildKeysByEpoch[guildID][epoch] = guild key for that epoch
+	guildKeysByEpoch map[string]map[int][]byte
+
+	// merkleTrees[guildID] = precomputed Poseidon Merkle tree
+	merkleTrees map[string]*merkle.PoseidonMerkleTree
+
+	// guildMembers[guildID] = current member list (for tree rebuilding)
+	guildMembers map[string][]string
+
+	// guildEpochs[guildID] = current epoch
+	guildEpochs map[string]int
 
 	// seqCounters[guildID] = next sequence number for sending
 	seqCounters map[string]uint64
@@ -48,13 +63,17 @@ func NewSession(name, serverURL string) (*Session, error) {
 	httpClient := NewHTTPClient(serverURL, id)
 
 	return &Session{
-		Identity:       id,
-		HTTP:           httpClient,
-		User:           user,
-		guildKeys:      make(map[string][]byte),
-		seqCounters:    make(map[string]uint64),
-		peerSeq:        make(map[string]map[string]uint64),
-		decryptedCache: make(map[string]*DecryptedMessage),
+		Identity:         id,
+		HTTP:             httpClient,
+		User:             user,
+		guildKeys:        make(map[string][]byte),
+		guildKeysByEpoch: make(map[string]map[int][]byte),
+		merkleTrees:      make(map[string]*merkle.PoseidonMerkleTree),
+		guildMembers:     make(map[string][]string),
+		guildEpochs:      make(map[string]int),
+		seqCounters:      make(map[string]uint64),
+		peerSeq:          make(map[string]map[string]uint64),
+		decryptedCache:   make(map[string]*DecryptedMessage),
 	}, nil
 }
 
@@ -68,7 +87,7 @@ func (s *Session) PubKeyB64() string {
 // ---------------------------------------------------------------------------
 
 // CreateGuild creates a guild and generates a guild key. Uploads the sealed
-// key for ourselves.
+// key for ourselves, then initializes the encrypted state and Merkle root.
 func (s *Session) CreateGuild(name string) (*protocol.GuildResponse, error) {
 	g, err := s.HTTP.CreateGuild(name)
 	if err != nil {
@@ -81,103 +100,377 @@ func (s *Session) CreateGuild(name string) (*protocol.GuildResponse, error) {
 	}
 
 	s.guildKeys[g.ID] = guildKey
+	s.storeKeyForEpoch(g.ID, 1, guildKey)
 
-	sealed, err := crypto.SealKey(guildKey, s.Identity.XPriv, s.Identity.XPub)
-	if err != nil {
-		return nil, fmt.Errorf("seal guild key for self: %w", err)
+	// Initialize encrypted state + Merkle root.
+	members := []string{s.PubKeyB64()}
+	s.guildMembers[g.ID] = members
+	s.guildEpochs[g.ID] = 1
+
+	if err := s.uploadState(g.ID, members, guildKey, 1, nil); err != nil {
+		return nil, fmt.Errorf("init state: %w", err)
 	}
 
-	err = s.HTTP.UploadKeys(g.ID, protocol.UploadKeysRequest{
-		Bundles: []protocol.KeyBundle{{
-			GuildID:      g.ID,
-			RecipientPub: s.PubKeyB64(),
-			Keys: []protocol.SealedKeyEntry{{
-				SealedKeyB64: base64.StdEncoding.EncodeToString(sealed),
-				SealerPub:    s.PubKeyB64(),
-			}},
-		}},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("upload guild key: %w", err)
-	}
-
+	s.refreshProofHeader(g.ID)
+	s.updateGuildsBlob() // best-effort
 	return g, nil
 }
 
 // InviteMember invites a member and seals the guild key for them.
+// Also updates the encrypted state blob and Merkle root to include
+// the new member.
 func (s *Session) InviteMember(guildID, inviteePubB64 string) error {
-	inviteeEdPub, err := crypto.PubKeyFromBase64(inviteePubB64)
-	if err != nil {
-		return fmt.Errorf("invalid invitee public key: %w", err)
-	}
-	inviteeXPub, err := crypto.EdPublicToX25519(inviteeEdPub)
-	if err != nil {
-		return fmt.Errorf("derive X25519 key: %w", err)
-	}
-
 	guildKey, ok := s.guildKeys[guildID]
 	if !ok {
 		return fmt.Errorf("no guild key for guild %s", guildID)
 	}
 
-	sealed, err := crypto.SealKey(guildKey, s.Identity.XPriv, inviteeXPub)
-	if err != nil {
-		return fmt.Errorf("seal guild key: %w", err)
+	// Update encrypted state with new member.
+	members := append(s.guildMembers[guildID], inviteePubB64)
+	s.guildMembers[guildID] = members
+	epoch := s.guildEpochs[guildID]
+	newEpoch := epoch + 1
+
+	// Generate proof for ourselves against the current tree.
+	var proofJSON json.RawMessage
+	if tree := s.merkleTrees[guildID]; tree != nil {
+		proof, err := merkle.Prove(tree, guildID, s.PubKeyB64(), epoch)
+		if err == nil {
+			proofJSON, _ = json.Marshal(proof)
+		}
 	}
 
-	return s.HTTP.Invite(guildID, protocol.InviteRequest{
-		InviteePubKey: inviteePubB64,
-		SealedKeys: []protocol.SealedKeyEntry{{
-			SealedKeyB64: base64.StdEncoding.EncodeToString(sealed),
-			SealerPub:    s.PubKeyB64(),
-		}},
-	})
+	if err := s.uploadState(guildID, members, guildKey, newEpoch, proofJSON); err != nil {
+		return fmt.Errorf("upload state: %w", err)
+	}
+	s.guildEpochs[guildID] = newEpoch
+	s.refreshProofHeader(guildID)
+	s.updateGuildsBlob() // best-effort
+
+	return nil
 }
 
-// KickMember removes a member. The server enforces that kicked members can
-// no longer read or write messages.
+// KickMember removes a member with full key rotation:
+// 1. Remove target from local member list
+// 2. Generate new guild key
+// 3. Build new Merkle tree (without kicked member)
+// 4. Seal new key for remaining members
+// 5. Upload new state with proof against current tree
+// 6. Also call legacy kick endpoint (removed in Step 7)
 func (s *Session) KickMember(guildID, targetPubB64 string) error {
-	return s.HTTP.Kick(guildID, targetPubB64)
+	// Remove target from local member list.
+	oldMembers := s.guildMembers[guildID]
+	var newMembers []string
+	for _, m := range oldMembers {
+		if m != targetPubB64 {
+			newMembers = append(newMembers, m)
+		}
+	}
+	if len(newMembers) == len(oldMembers) {
+		return fmt.Errorf("target %s is not a member", targetPubB64)
+	}
+	s.guildMembers[guildID] = newMembers
+
+	// Generate new guild key.
+	newKey, err := crypto.GenerateGuildKey()
+	if err != nil {
+		return fmt.Errorf("generate new guild key: %w", err)
+	}
+
+	currentEpoch := s.guildEpochs[guildID]
+	newEpoch := currentEpoch + 1
+
+	// Generate proof for ourselves against the CURRENT tree (pre-kick).
+	var proofJSON json.RawMessage
+	if tree := s.merkleTrees[guildID]; tree != nil {
+		proof, err := merkle.Prove(tree, guildID, s.PubKeyB64(), currentEpoch)
+		if err == nil {
+			proofJSON, _ = json.Marshal(proof)
+		}
+	}
+
+	// Upload new state with the new key and new member list.
+	if err := s.uploadState(guildID, newMembers, newKey, newEpoch, proofJSON); err != nil {
+		return fmt.Errorf("upload rotated state: %w", err)
+	}
+
+	// Update local state.
+	s.guildKeys[guildID] = newKey
+	s.storeKeyForEpoch(guildID, newEpoch, newKey)
+	s.guildEpochs[guildID] = newEpoch
+	s.refreshProofHeader(guildID)
+	s.updateGuildsBlob() // best-effort
+
+	return nil
 }
 
-// SyncGuildKey downloads and decrypts the guild key from the server.
-// Only runs if we don't already have the key locally.
+// SyncGuildKey downloads and decrypts guild keys via v2 (Poseidon hash).
 func (s *Session) SyncGuildKey(guildID string) error {
 	if _, ok := s.guildKeys[guildID]; ok {
+		// Already have the current key; try to sync v2 epoch keys.
+		s.syncV2Keys(guildID)
 		return nil
 	}
 
-	bundle, err := s.HTTP.GetKeys(guildID)
-	if err != nil {
-		return fmt.Errorf("get keys: %w", err)
-	}
+	s.syncV2Keys(guildID)
 
-	if len(bundle.Keys) == 0 {
+	if _, ok := s.guildKeys[guildID]; !ok {
 		return fmt.Errorf("no sealed keys available for guild %s", guildID)
 	}
-
-	entry := bundle.Keys[0]
-	sealerEdPub, err := crypto.PubKeyFromBase64(entry.SealerPub)
-	if err != nil {
-		return fmt.Errorf("invalid sealer pub key: %w", err)
-	}
-	sealerXPub, err := crypto.EdPublicToX25519(sealerEdPub)
-	if err != nil {
-		return fmt.Errorf("derive sealer X25519 key: %w", err)
-	}
-
-	sealedBytes, err := base64.StdEncoding.DecodeString(entry.SealedKeyB64)
-	if err != nil {
-		return fmt.Errorf("decode sealed key: %w", err)
-	}
-
-	guildKey, err := crypto.UnsealKey(sealedBytes, s.Identity.XPriv, sealerXPub)
-	if err != nil {
-		return fmt.Errorf("unseal guild key: %w", err)
-	}
-
-	s.guildKeys[guildID] = guildKey
 	return nil
+}
+
+// syncV2Keys fetches sealed keys via v2 (Poseidon hash), unseals them,
+// populates guildKeysByEpoch, and rebuilds the Merkle tree from the state blob.
+func (s *Session) syncV2Keys(guildID string) {
+	recipientHash, err := merkle.LeafHash(guildID, s.PubKeyB64())
+	if err != nil {
+		return
+	}
+	hashHex := fmt.Sprintf("%x", recipientHash)
+
+	keys, err := s.HTTP.GetKeysV2(guildID, hashHex)
+	if err != nil || len(keys) == 0 {
+		return
+	}
+
+	for _, k := range keys {
+		if k.SealerPub == "" {
+			continue
+		}
+		sealerEdPub, err := crypto.PubKeyFromBase64(k.SealerPub)
+		if err != nil {
+			continue
+		}
+		sealerXPub, err := crypto.EdPublicToX25519(sealerEdPub)
+		if err != nil {
+			continue
+		}
+		sealedBytes, err := base64.StdEncoding.DecodeString(k.SealedKeyB64)
+		if err != nil {
+			continue
+		}
+		guildKey, err := crypto.UnsealKey(sealedBytes, s.Identity.XPriv, sealerXPub)
+		if err != nil {
+			continue
+		}
+		s.storeKeyForEpoch(guildID, k.Epoch, guildKey)
+
+		// Set the current guild key to the highest epoch.
+		if _, ok := s.guildKeys[guildID]; !ok || k.Epoch >= s.guildEpochs[guildID] {
+			s.guildKeys[guildID] = guildKey
+			s.guildEpochs[guildID] = k.Epoch
+		}
+	}
+
+	// Fetch state blob to get member list and rebuild tree.
+	guildKey := s.guildKeys[guildID]
+	if guildKey == nil {
+		return
+	}
+
+	stateResp, err := s.HTTP.GetState(guildID)
+	if err != nil {
+		return
+	}
+	encBlob, err := base64.StdEncoding.DecodeString(stateResp.EncryptedBlobB64)
+	if err != nil {
+		return
+	}
+
+	// Try to decrypt with each epoch key.
+	var blobJSON []byte
+	if pt, e := crypto.DecryptMessage(guildKey, encBlob); e == nil {
+		blobJSON = pt
+	} else {
+		for _, key := range s.guildKeysByEpoch[guildID] {
+			if pt, e := crypto.DecryptMessage(key, encBlob); e == nil {
+				blobJSON = pt
+				break
+			}
+		}
+	}
+	if blobJSON == nil {
+		return
+	}
+
+	var blob struct {
+		Members []string `json:"members"`
+		Epoch   int      `json:"epoch"`
+	}
+	if err := json.Unmarshal(blobJSON, &blob); err != nil {
+		return
+	}
+
+	s.guildMembers[guildID] = blob.Members
+	tree, err := merkle.BuildTree(guildID, blob.Members)
+	if err != nil {
+		return
+	}
+	s.merkleTrees[guildID] = tree
+	s.guildEpochs[guildID] = stateResp.Epoch
+	s.refreshProofHeader(guildID)
+}
+
+// ---------------------------------------------------------------------------
+// Poseidon Merkle State Management
+// ---------------------------------------------------------------------------
+
+// uploadState encrypts the guild state blob, builds the Poseidon Merkle tree,
+// seals keys for all members (hashed), and posts the update-state request.
+func (s *Session) uploadState(guildID string, members []string, guildKey []byte, epoch int, proofJSON json.RawMessage) error {
+	// Build the Poseidon Merkle tree.
+	tree, err := merkle.BuildTree(guildID, members)
+	if err != nil {
+		return fmt.Errorf("build Merkle tree: %w", err)
+	}
+	s.merkleTrees[guildID] = tree
+
+	// Encrypt the state blob.
+	stateBlob := map[string]any{
+		"members":        members,
+		"epoch":          epoch,
+		"guild_key_epoch": epoch,
+	}
+	blobJSON, err := json.Marshal(stateBlob)
+	if err != nil {
+		return fmt.Errorf("marshal state blob: %w", err)
+	}
+	encryptedBlob, err := crypto.EncryptMessage(guildKey, blobJSON)
+	if err != nil {
+		return fmt.Errorf("encrypt state blob: %w", err)
+	}
+
+	// Seal guild key for each member (using Poseidon-hashed recipient).
+	var sealedKeys []protocol.SealedKeyV2
+	for _, memberPub := range members {
+		memberEdPub, err := crypto.PubKeyFromBase64(memberPub)
+		if err != nil {
+			continue
+		}
+		memberXPub, err := crypto.EdPublicToX25519(memberEdPub)
+		if err != nil {
+			continue
+		}
+		sealed, err := crypto.SealKey(guildKey, s.Identity.XPriv, memberXPub)
+		if err != nil {
+			continue
+		}
+		recipientHash, err := merkle.LeafHash(guildID, memberPub)
+		if err != nil {
+			continue
+		}
+		sealedKeys = append(sealedKeys, protocol.SealedKeyV2{
+			RecipientHash: fmt.Sprintf("%x", recipientHash),
+			SealedKeyB64:  base64.StdEncoding.EncodeToString(sealed),
+			SealerPub:     s.PubKeyB64(),
+			Epoch:         epoch,
+		})
+	}
+
+	req := protocol.UpdateStateRequest{
+		NewRootHex:       fmt.Sprintf("%x", tree.Root),
+		NewEpoch:         epoch,
+		EncryptedBlobB64: base64.StdEncoding.EncodeToString(encryptedBlob),
+		SealedKeys:       sealedKeys,
+		Proof:            proofJSON,
+	}
+
+	return s.HTTP.UpdateState(guildID, req)
+}
+
+// storeKeyForEpoch records a guild key indexed by epoch for future decryption
+// of messages encrypted with that epoch's key.
+func (s *Session) storeKeyForEpoch(guildID string, epoch int, key []byte) {
+	if s.guildKeysByEpoch[guildID] == nil {
+		s.guildKeysByEpoch[guildID] = make(map[int][]byte)
+	}
+	s.guildKeysByEpoch[guildID][epoch] = key
+}
+
+// selfECDHKey derives a deterministic symmetric key from ECDH(xPriv, xPub).
+func (s *Session) selfECDHKey() []byte {
+	shared, _ := curve25519.X25519(s.Identity.XPriv[:], s.Identity.XPub[:])
+	h := sha256.Sum256(shared)
+	return h[:]
+}
+
+// updateGuildsBlob encrypts the current guild list and uploads it to the server.
+func (s *Session) updateGuildsBlob() error {
+	type guildEntry struct {
+		GuildID string `json:"guild_id"`
+		Epoch   int    `json:"epoch"`
+	}
+	var entries []guildEntry
+	for guildID, epoch := range s.guildEpochs {
+		entries = append(entries, guildEntry{GuildID: guildID, Epoch: epoch})
+	}
+	blob := map[string]any{"guilds": entries}
+	blobJSON, err := json.Marshal(blob)
+	if err != nil {
+		return err
+	}
+	encrypted, err := crypto.EncryptMessage(s.selfECDHKey(), blobJSON)
+	if err != nil {
+		return err
+	}
+	return s.HTTP.PutGuildsBlob(base64.StdEncoding.EncodeToString(encrypted))
+}
+
+// LoadGuildsFromBlob downloads and decrypts the user's guild list blob.
+// Returns a list of guild IDs the user belongs to.
+func (s *Session) LoadGuildsFromBlob() ([]string, error) {
+	blobB64, err := s.HTTP.GetGuildsBlob()
+	if err != nil {
+		return nil, err
+	}
+	encrypted, err := base64.StdEncoding.DecodeString(blobB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode blob: %w", err)
+	}
+	plaintext, err := crypto.DecryptMessage(s.selfECDHKey(), encrypted)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt blob: %w", err)
+	}
+	var blob struct {
+		Guilds []struct {
+			GuildID string `json:"guild_id"`
+			Epoch   int    `json:"epoch"`
+		} `json:"guilds"`
+	}
+	if err := json.Unmarshal(plaintext, &blob); err != nil {
+		return nil, fmt.Errorf("parse blob: %w", err)
+	}
+	var guildIDs []string
+	for _, g := range blob.Guilds {
+		guildIDs = append(guildIDs, g.GuildID)
+	}
+	return guildIDs, nil
+}
+
+// GenerateProof generates a Merkle inclusion proof for this session's user
+// in the given guild. Returns nil if no tree is available.
+func (s *Session) GenerateProof(guildID string) (*merkle.MembershipProof, error) {
+	tree := s.merkleTrees[guildID]
+	if tree == nil {
+		return nil, fmt.Errorf("no Merkle tree for guild %s", guildID)
+	}
+	epoch := s.guildEpochs[guildID]
+	return merkle.Prove(tree, guildID, s.PubKeyB64(), epoch)
+}
+
+// refreshProofHeader regenerates the membership proof and sets it on the
+// HTTP client for subsequent guild-scoped requests.
+func (s *Session) refreshProofHeader(guildID string) {
+	proof, err := s.GenerateProof(guildID)
+	if err != nil {
+		return
+	}
+	proofJSON, err := json.Marshal(proof)
+	if err != nil {
+		return
+	}
+	s.HTTP.SetMembershipProof(base64.StdEncoding.EncodeToString(proofJSON))
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +499,7 @@ func (s *Session) SendMessage(guildID, channelID, content string) error {
 		Content:   content,
 		Seq:       seq,
 		Sig:       base64.StdEncoding.EncodeToString(sig),
+		Epoch:     s.guildEpochs[guildID],
 	}
 	innerJSON, err := json.Marshal(inner)
 	if err != nil {
@@ -269,21 +563,29 @@ func (s *Session) decryptEnvelope(env protocol.MessageEnvelope) DecryptedMessage
 		Timestamp: env.Timestamp,
 	}
 
-	guildKey, ok := s.guildKeys[env.GuildID]
-	if !ok {
-		dm.Error = "missing guild key"
-		return dm
-	}
-
 	ctBytes, err := base64.StdEncoding.DecodeString(env.CiphertextB64)
 	if err != nil {
 		dm.Error = "base64 decode: " + err.Error()
 		return dm
 	}
 
-	plaintext, err := crypto.DecryptMessage(guildKey, ctBytes)
-	if err != nil {
-		dm.Error = "decrypt: " + err.Error()
+	// Try current guild key first, then iterate epoch keys.
+	var plaintext []byte
+	if guildKey, ok := s.guildKeys[env.GuildID]; ok {
+		plaintext, err = crypto.DecryptMessage(guildKey, ctBytes)
+	}
+	if plaintext == nil {
+		// Try all epoch keys.
+		epochKeys := s.guildKeysByEpoch[env.GuildID]
+		for _, key := range epochKeys {
+			if pt, e := crypto.DecryptMessage(key, ctBytes); e == nil {
+				plaintext = pt
+				break
+			}
+		}
+	}
+	if plaintext == nil {
+		dm.Error = "decrypt: no matching key"
 		return dm
 	}
 

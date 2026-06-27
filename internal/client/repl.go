@@ -142,18 +142,22 @@ func cmdUsers(sess *Session) {
 }
 
 func cmdGuilds(sess *Session) {
-	gs, err := sess.HTTP.ListGuilds()
+	guildIDs, err := sess.LoadGuildsFromBlob()
 	if err != nil {
-		fmt.Printf("  error: %v\n", err)
+		fmt.Printf("  error loading guilds blob: %v\n", err)
 		return
 	}
-	if len(gs) == 0 {
+	if len(guildIDs) == 0 {
 		fmt.Println("  (no guilds)")
 		return
 	}
-	for _, g := range gs {
-		fmt.Printf("  %-36s  %s  (%d members)\n",
-			g.ID, g.Name, len(g.Members))
+	for _, id := range guildIDs {
+		g, err := sess.HTTP.GetGuild(id)
+		if err != nil {
+			fmt.Printf("  %-36s  (error: %v)\n", id, err)
+			continue
+		}
+		fmt.Printf("  %-36s  %s\n", g.ID, g.Name)
 	}
 }
 
@@ -170,8 +174,9 @@ func cmdGuild(sess *Session, args []string) {
 	fmt.Printf("  id:      %s\n", g.ID)
 	fmt.Printf("  name:    %s\n", g.Name)
 	fmt.Printf("  owner:   %s\n", g.OwnerPub[:16]+"...")
-	fmt.Printf("  members: %d\n", len(g.Members))
-	for _, pk := range g.Members {
+	members := sess.guildMembers[args[0]]
+	fmt.Printf("  members: %d\n", len(members))
+	for _, pk := range members {
 		tag := ""
 		if pk == sess.PubKeyB64() {
 			tag = " (you)"
@@ -222,13 +227,9 @@ func cmdMembers(sess *Session, args []string) {
 		fmt.Println("  usage: members GUILD_ID")
 		return
 	}
-	members, err := sess.HTTP.ListMembers(args[0])
-	if err != nil {
-		fmt.Printf("  error: %v\n", err)
-		return
-	}
+	members := sess.guildMembers[args[0]]
 	if len(members) == 0 {
-		fmt.Println("  (no members)")
+		fmt.Println("  (no members — sync guild key first)")
 		return
 	}
 	for _, pk := range members {

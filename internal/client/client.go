@@ -20,9 +20,10 @@ import (
 // HTTPClient wraps all REST calls to the angelcord server, with Ed25519
 // request signing for authenticated endpoints.
 type HTTPClient struct {
-	baseURL  string
-	http     *http.Client
-	identity *crypto.Identity
+	baseURL        string
+	http           *http.Client
+	identity       *crypto.Identity
+	membershipProof string // base64-encoded proof header for guild requests
 }
 
 func NewHTTPClient(baseURL string, identity *crypto.Identity) *HTTPClient {
@@ -31,6 +32,12 @@ func NewHTTPClient(baseURL string, identity *crypto.Identity) *HTTPClient {
 		http:     &http.Client{Timeout: 10 * time.Second},
 		identity: identity,
 	}
+}
+
+// SetMembershipProof sets the base64-encoded membership proof header
+// for guild-scoped requests.
+func (c *HTTPClient) SetMembershipProof(proofB64 string) {
+	c.membershipProof = proofB64
 }
 
 // ---------------------------------------------------------------------------
@@ -64,6 +71,9 @@ func (c *HTTPClient) doJSON(method, path string, body any, dst any) error {
 			sig := c.identity.SignRequest(method, path, bodyBytes)
 			req.Header.Set("X-Signature", base64.StdEncoding.EncodeToString(sig))
 		}
+	}
+	if c.membershipProof != "" && strings.Contains(path, "/api/guilds/") {
+		req.Header.Set("X-Membership-Proof", c.membershipProof)
 	}
 
 	resp, err := c.http.Do(req)
@@ -119,55 +129,10 @@ func (c *HTTPClient) CreateGuild(name string) (*protocol.GuildResponse, error) {
 	return &g, err
 }
 
-func (c *HTTPClient) ListGuilds() ([]protocol.GuildResponse, error) {
-	var gs []protocol.GuildResponse
-	err := c.doJSON("GET", "/api/guilds", nil, &gs)
-	return gs, err
-}
-
 func (c *HTTPClient) GetGuild(id string) (*protocol.GuildResponse, error) {
 	var g protocol.GuildResponse
 	err := c.doJSON("GET", "/api/guilds/"+id, nil, &g)
 	return &g, err
-}
-
-// ---------------------------------------------------------------------------
-// Members
-// ---------------------------------------------------------------------------
-
-func (c *HTTPClient) Invite(guildID string, req protocol.InviteRequest) error {
-	return c.doJSON("POST", "/api/guilds/"+guildID+"/invite", req, nil)
-}
-
-func (c *HTTPClient) Kick(guildID, targetPubB64 string) error {
-	urlSafe := stdB64ToURLSafe(targetPubB64)
-	path := "/api/guilds/" + guildID + "/members/" + urlSafe
-	return c.doJSON("DELETE", path, nil, nil)
-}
-
-func stdB64ToURLSafe(s string) string {
-	r := strings.NewReplacer("+", "-", "/", "_")
-	return r.Replace(s)
-}
-
-func (c *HTTPClient) ListMembers(guildID string) ([]string, error) {
-	var members []string
-	err := c.doJSON("GET", "/api/guilds/"+guildID+"/members", nil, &members)
-	return members, err
-}
-
-// ---------------------------------------------------------------------------
-// Guild Keys
-// ---------------------------------------------------------------------------
-
-func (c *HTTPClient) UploadKeys(guildID string, req protocol.UploadKeysRequest) error {
-	return c.doJSON("POST", "/api/guilds/"+guildID+"/keys", req, nil)
-}
-
-func (c *HTTPClient) GetKeys(guildID string) (*protocol.KeyBundle, error) {
-	var bundle protocol.KeyBundle
-	err := c.doJSON("GET", "/api/guilds/"+guildID+"/keys", nil, &bundle)
-	return &bundle, err
 }
 
 // ---------------------------------------------------------------------------
@@ -188,4 +153,45 @@ func (c *HTTPClient) GetMessages(guildID string, after time.Time) ([]protocol.Me
 	var msgs []protocol.MessageEnvelope
 	err := c.doJSON("GET", path, nil, &msgs)
 	return msgs, err
+}
+
+// ---------------------------------------------------------------------------
+// User Guilds Blob
+// ---------------------------------------------------------------------------
+
+func (c *HTTPClient) PutGuildsBlob(encryptedBlobB64 string) error {
+	return c.doJSON("PUT", "/api/me/guilds-blob", map[string]string{
+		"encrypted_blob_b64": encryptedBlobB64,
+	}, nil)
+}
+
+func (c *HTTPClient) GetGuildsBlob() (string, error) {
+	var resp struct {
+		EncryptedBlobB64 string `json:"encrypted_blob_b64"`
+	}
+	err := c.doJSON("GET", "/api/me/guilds-blob", nil, &resp)
+	return resp.EncryptedBlobB64, err
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted State (Phase 2+)
+// ---------------------------------------------------------------------------
+
+func (c *HTTPClient) UpdateState(guildID string, req protocol.UpdateStateRequest) error {
+	return c.doJSON("POST", "/api/guilds/"+guildID+"/state", req, nil)
+}
+
+func (c *HTTPClient) GetState(guildID string) (*protocol.GuildStateResponse, error) {
+	var resp protocol.GuildStateResponse
+	err := c.doJSON("GET", "/api/guilds/"+guildID+"/state", nil, &resp)
+	return &resp, err
+}
+
+func (c *HTTPClient) GetKeysV2(guildID, recipientHash string) ([]protocol.SealedKeyV2, error) {
+	path := "/api/guilds/" + guildID + "/keys-v2?hash=" + recipientHash
+	var resp struct {
+		Keys []protocol.SealedKeyV2 `json:"keys"`
+	}
+	err := c.doJSON("GET", path, nil, &resp)
+	return resp.Keys, err
 }
