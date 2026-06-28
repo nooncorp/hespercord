@@ -17,14 +17,16 @@ var _ Storage = (*RelayStore)(nil)
 // encrypted message blobs, and sealed guild key bundles.
 type RelayStore struct {
 	mu            sync.RWMutex
-	users         map[string]*protocol.User                       // pubkey -> user
-	messages      map[string][]protocol.MessageEnvelope           // guildID -> messages
-	dms           map[string][]protocol.DMMessage                 // sorted-key -> messages
-	signalBundles map[string]SignalPreKeyBundle                   // pubkey -> bundle
-	signalOTKs    map[string][]SignalOneTimePreKey                // pubkey -> one-time prekeys
-	stateBlobs    map[string]stateBlob                            // guildID -> encrypted state blob
-	keysV2        map[string]map[string][]protocol.SealedKeyV2     // guildID -> recipientHash -> sealed keys (multi-epoch)
-	guildsBlobs   map[string]string                                // pubKeyHash -> encrypted guilds blob
+	users         map[string]*protocol.User                      // pubkey -> user
+	commitments   map[string]string                              // pubkey -> identity commitment hex
+	messages      map[string][]protocol.MessageEnvelope          // guildID -> messages
+	dms           map[string][]protocol.DMMessage                // sorted-key -> messages
+	signalBundles map[string]SignalPreKeyBundle                  // pubkey -> bundle
+	signalOTKs    map[string][]SignalOneTimePreKey               // pubkey -> one-time prekeys
+	stateBlobs    map[string]stateBlob                           // guildID -> encrypted state blob
+	keysV2        map[string]map[string][]protocol.SealedKeyV2  // guildID -> recipientHash -> sealed keys (multi-epoch)
+	guildsBlobs   map[string]string                              // pubKeyHash -> encrypted guilds blob
+	nullifiers    map[string]int                                 // "nullifier|scope|guildID" -> count
 }
 
 type stateBlob struct {
@@ -35,6 +37,7 @@ type stateBlob struct {
 func NewRelayStore() *RelayStore {
 	return &RelayStore{
 		users:         make(map[string]*protocol.User),
+		commitments:   make(map[string]string),
 		messages:      make(map[string][]protocol.MessageEnvelope),
 		dms:           make(map[string][]protocol.DMMessage),
 		signalBundles: make(map[string]SignalPreKeyBundle),
@@ -42,6 +45,7 @@ func NewRelayStore() *RelayStore {
 		stateBlobs:    make(map[string]stateBlob),
 		keysV2:        make(map[string]map[string][]protocol.SealedKeyV2),
 		guildsBlobs:   make(map[string]string),
+		nullifiers:    make(map[string]int),
 	}
 }
 
@@ -50,10 +54,17 @@ func NewRelayStore() *RelayStore {
 // ---------------------------------------------------------------------------
 
 func (s *RelayStore) RegisterUser(name, pubKey string) *protocol.User {
+	return s.RegisterUserWithCommitment(name, pubKey, "")
+}
+
+func (s *RelayStore) RegisterUserWithCommitment(name, pubKey, identityCommitment string) *protocol.User {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := &protocol.User{Name: name, PubKey: pubKey}
 	s.users[pubKey] = u
+	if identityCommitment != "" {
+		s.commitments[pubKey] = identityCommitment
+	}
 	return u
 }
 
@@ -76,9 +87,23 @@ func (s *RelayStore) ListUsers() []protocol.User {
 	defer s.mu.RUnlock()
 	out := make([]protocol.User, 0, len(s.users))
 	for _, u := range s.users {
-		out = append(out, *u)
+		out = append(out, protocol.User{
+			Name:               u.Name,
+			PubKey:             u.PubKey,
+			IdentityCommitment: s.commitments[u.PubKey],
+		})
 	}
 	return out
+}
+
+func (s *RelayStore) GetIdentityCommitment(pubKey string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.commitments[pubKey]
+	if !ok {
+		return "", fmt.Errorf("no commitment for pubkey")
+	}
+	return c, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +308,23 @@ func (s *RelayStore) GetKeysV2(guildID, recipientHash string) ([]protocol.Sealed
 		return out, nil
 	}
 	return nil, nil
+}
+
+// --- Nullifier tracking (in-memory) ---
+
+func (s *RelayStore) RecordNullifier(guildID, nullifier, nullifierScope string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := nullifier + "|" + nullifierScope + "|" + guildID
+	s.nullifiers[key]++
+	return s.nullifiers[key], nil
+}
+
+func (s *RelayStore) CheckNullifierRate(guildID, nullifier, nullifierScope string) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := nullifier + "|" + nullifierScope + "|" + guildID
+	return s.nullifiers[key], nil
 }
 
 // --- User Guilds Blob (in-memory) ---

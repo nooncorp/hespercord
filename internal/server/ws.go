@@ -9,6 +9,8 @@ import (
 
 	"github.com/anthropic/angelcord/internal/guild"
 	"github.com/anthropic/angelcord/internal/merkle"
+	"github.com/anthropic/angelcord/internal/protocol"
+	"github.com/anthropic/angelcord/internal/zkverify"
 	"github.com/gorilla/websocket"
 )
 
@@ -116,7 +118,7 @@ func (c *WSClient) readPump() {
 }
 
 // verifySubscribe checks membership for a WS subscribe request.
-// Proof is required — no legacy fallback.
+// Tries sealed sender proof first, then falls back to legacy membership proof.
 func (h *WSHub) verifySubscribe(guildID, pubKey, proofB64 string) *guildSub {
 	// No guild state configured — allow all (backward compatible).
 	if h.gs == nil {
@@ -131,6 +133,25 @@ func (h *WSHub) verifySubscribe(guildID, pubKey, proofB64 string) *guildSub {
 	if err != nil {
 		return nil
 	}
+
+	rootBytes, epoch, err := h.gs.GetMemberRoot(guildID)
+	if err != nil || rootBytes == nil {
+		return nil
+	}
+
+	// Try sealed sender proof (has "proof" field with "pi_a").
+	var ssp protocol.SealedSenderProof
+	if jsonErr := json.Unmarshal(proofJSON, &ssp); jsonErr == nil && ssp.Proof != nil {
+		if zkverify.IsReady() && ssp.GuildID == guildID &&
+			(ssp.Epoch == epoch || ssp.Epoch == epoch-1) {
+			if err := zkverify.VerifyProof(ssp.Proof, ssp.PublicSignals); err == nil {
+				return &guildSub{epoch: epoch}
+			}
+		}
+		return nil
+	}
+
+	// Fall back to legacy membership proof.
 	var proof merkle.MembershipProof
 	if err := json.Unmarshal(proofJSON, &proof); err != nil {
 		return nil
@@ -138,8 +159,7 @@ func (h *WSHub) verifySubscribe(guildID, pubKey, proofB64 string) *guildSub {
 	if proof.MemberPub != pubKey || proof.GuildID != guildID {
 		return nil
 	}
-	rootBytes, epoch, err := h.gs.GetMemberRoot(guildID)
-	if err != nil || rootBytes == nil || proof.Epoch != epoch {
+	if proof.Epoch != epoch {
 		return nil
 	}
 	root := merkle.RootFromBytes(rootBytes)

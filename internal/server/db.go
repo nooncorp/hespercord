@@ -12,16 +12,21 @@ import (
 
 const schema = `
 CREATE TABLE IF NOT EXISTS users (
-	discord_id        TEXT PRIMARY KEY,
-	username          TEXT NOT NULL,
-	avatar_url        TEXT NOT NULL DEFAULT '',
-	ed25519_pub       TEXT NOT NULL UNIQUE,
-	x25519_pub        TEXT NOT NULL,
-	encrypted_privkey BLOB NOT NULL,
-	key_salt          BLOB NOT NULL,
-	key_iterations    INTEGER NOT NULL,
-	created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+	discord_id          TEXT PRIMARY KEY,
+	username            TEXT NOT NULL,
+	avatar_url          TEXT NOT NULL DEFAULT '',
+	ed25519_pub         TEXT NOT NULL UNIQUE,
+	x25519_pub          TEXT NOT NULL,
+	encrypted_privkey   BLOB NOT NULL,
+	key_salt            BLOB NOT NULL,
+	key_iterations      INTEGER NOT NULL,
+	identity_commitment TEXT NOT NULL DEFAULT '',
+	created_at          DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Migration: add identity_commitment column if upgrading from an older schema.
+-- This is a no-op if the column already exists (SQLite ignores duplicate ADD COLUMN).
+-- We use a separate exec in NewDB rather than here to handle the ALTER gracefully.
 
 CREATE TABLE IF NOT EXISTS guild_member_avatars (
 	guild_id             TEXT NOT NULL,
@@ -99,6 +104,16 @@ CREATE TABLE IF NOT EXISTS dm_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_dm_sender_recip ON dm_messages(sender_pub, recipient_pub, created_at);
 CREATE INDEX IF NOT EXISTS idx_dm_recip_sender ON dm_messages(recipient_pub, sender_pub, created_at);
+
+CREATE TABLE IF NOT EXISTS nullifier_usage (
+	nullifier       TEXT NOT NULL,
+	nullifier_scope TEXT NOT NULL,
+	guild_id        TEXT NOT NULL,
+	msg_count       INTEGER NOT NULL DEFAULT 0,
+	first_seen      DATETIME NOT NULL,
+	PRIMARY KEY (nullifier, nullifier_scope, guild_id)
+);
+CREATE INDEX IF NOT EXISTS idx_nullifier_scope ON nullifier_usage(guild_id, nullifier_scope);
 `
 
 // Verify DB satisfies Storage at compile time.
@@ -122,6 +137,10 @@ func NewDB(dsn string) (*DB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
+	// Migration: add identity_commitment column for existing databases that
+	// predate the sealed-sender feature. SQLite returns an error if the column
+	// already exists; we ignore it.
+	db.Exec(`ALTER TABLE users ADD COLUMN identity_commitment TEXT NOT NULL DEFAULT ''`)
 	return &DB{db: db}, nil
 }
 
@@ -168,7 +187,7 @@ func (d *DB) UpdateUserAvatar(discordID, avatarURL string) {
 }
 
 func (d *DB) ListUsers() []protocol.User {
-	rows, err := d.db.Query(`SELECT username, ed25519_pub FROM users`)
+	rows, err := d.db.Query(`SELECT username, ed25519_pub, COALESCE(identity_commitment,'') FROM users`)
 	if err != nil {
 		return nil
 	}
@@ -176,7 +195,7 @@ func (d *DB) ListUsers() []protocol.User {
 	var out []protocol.User
 	for rows.Next() {
 		var u protocol.User
-		if err := rows.Scan(&u.Name, &u.PubKey); err != nil {
+		if err := rows.Scan(&u.Name, &u.PubKey, &u.IdentityCommitment); err != nil {
 			return out
 		}
 		out = append(out, u)
@@ -192,12 +211,28 @@ func (d *DB) UserExistsByPubKey(pub string) bool {
 
 // RegisterUser implements Storage for CLI clients (no Discord SSO).
 func (d *DB) RegisterUser(name, pubKey string) *protocol.User {
+	return d.RegisterUserWithCommitment(name, pubKey, "")
+}
+
+// RegisterUserWithCommitment registers a user and stores their ZK identity commitment.
+func (d *DB) RegisterUserWithCommitment(name, pubKey, identityCommitment string) *protocol.User {
 	d.db.Exec(
-		`INSERT OR IGNORE INTO users (discord_id, username, avatar_url, ed25519_pub, x25519_pub, encrypted_privkey, key_salt, key_iterations)
-		 VALUES (?, ?, '', ?, '', '', '', 0)`,
-		"cli:"+pubKey, name, pubKey,
+		`INSERT OR IGNORE INTO users (discord_id, username, avatar_url, ed25519_pub, x25519_pub, encrypted_privkey, key_salt, key_iterations, identity_commitment)
+		 VALUES (?, ?, '', ?, '', '', '', 0, ?)`,
+		"cli:"+pubKey, name, pubKey, identityCommitment,
 	)
 	return &protocol.User{Name: name, PubKey: pubKey}
+}
+
+// GetIdentityCommitment returns the ZK identity commitment for a user by their Ed25519 pubkey.
+func (d *DB) GetIdentityCommitment(pubKey string) (string, error) {
+	var commitment string
+	err := d.db.QueryRow(
+		`SELECT identity_commitment FROM users WHERE ed25519_pub = ?`, pubKey).Scan(&commitment)
+	if err != nil {
+		return "", err
+	}
+	return commitment, nil
 }
 
 // UserExists implements Storage.
@@ -468,6 +503,40 @@ func (d *DB) GetGuildMemberAvatars(guildID string) ([]GuildMemberAvatar, error) 
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// --- Nullifier tracking (sealed sender rate limiting) ---
+
+// RecordNullifier increments the usage count for a (nullifier, scope, guild) tuple.
+// Returns the new count after incrementing.
+func (d *DB) RecordNullifier(guildID, nullifier, nullifierScope string) (int, error) {
+	now := time.Now()
+	_, err := d.db.Exec(
+		`INSERT INTO nullifier_usage (nullifier, nullifier_scope, guild_id, msg_count, first_seen)
+		 VALUES (?, ?, ?, 1, ?)
+		 ON CONFLICT(nullifier, nullifier_scope, guild_id)
+		 DO UPDATE SET msg_count = msg_count + 1`,
+		nullifier, nullifierScope, guildID, now)
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	d.db.QueryRow(
+		`SELECT msg_count FROM nullifier_usage WHERE nullifier = ? AND nullifier_scope = ? AND guild_id = ?`,
+		nullifier, nullifierScope, guildID).Scan(&count)
+	return count, nil
+}
+
+// CheckNullifierRate returns the current usage count for a (nullifier, scope, guild) tuple.
+func (d *DB) CheckNullifierRate(guildID, nullifier, nullifierScope string) (int, error) {
+	var count int
+	err := d.db.QueryRow(
+		`SELECT COALESCE(msg_count, 0) FROM nullifier_usage WHERE nullifier = ? AND nullifier_scope = ? AND guild_id = ?`,
+		nullifier, nullifierScope, guildID).Scan(&count)
+	if err != nil {
+		return 0, nil // not found = 0
+	}
+	return count, nil
 }
 
 // --- User Guilds Blob ---

@@ -3,6 +3,7 @@ package angelcord_test
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http/httptest"
 	"testing"
 
@@ -266,7 +267,8 @@ func TestE2E_KickAndRevocation(t *testing.T) {
 	_ = proofErr
 
 	// Verify Eve doesn't have the new sealed key.
-	eveHash, _ := merkle.LeafHash(g.ID, eve.PubKeyB64())
+	// Keys are sealed with V2 hash (commitment-based) since all users have commitments.
+	eveHash, _ := merkle.LeafHashV2(g.ID, eve.Identity.ZKCommitment)
 	eveKeys, _ := alice.HTTP.GetKeysV2(g.ID, fmt.Sprintf("%x", eveHash))
 	// Eve may have keys from earlier epochs, but not from epoch 4.
 	hasNewEpochKey := false
@@ -370,16 +372,21 @@ func TestE2E_ProofBasedFlow(t *testing.T) {
 	}
 	t.Logf("eve correctly blocked: %v", err)
 
-	// Verify the Merkle root matches what the client computed.
-	tree, err := merkle.BuildTree(g.ID, []string{alice.PubKeyB64(), bob.PubKeyB64()})
+	// Verify the Merkle root matches what the client computed (V2 extended root).
+	// Since both users registered with ZK commitments, the stored root is a
+	// V2 tree extended to depth 20.
+	aliceCommitment := alice.Identity.ZKCommitment
+	bobCommitment := bob.Identity.ZKCommitment
+	treeV2, err := merkle.BuildTreeV2(g.ID, []*big.Int{aliceCommitment, bobCommitment})
 	if err != nil {
-		t.Fatalf("build verification tree: %v", err)
+		t.Fatalf("build verification V2 tree: %v", err)
 	}
-	expectedRootHex := fmt.Sprintf("%x", tree.Root)
+	extendedRoot := merkle.ExtendRoot(treeV2.Root, treeV2.NaturalDepth())
+	expectedRootHex := fmt.Sprintf("%x", extendedRoot)
 	if state.RootHex != expectedRootHex {
 		t.Fatalf("root mismatch:\n  server: %s\n  local:  %s", state.RootHex, expectedRootHex)
 	}
-	t.Logf("Merkle root matches: %s", state.RootHex[:32]+"...")
+	t.Logf("Merkle root matches (V2 extended): %s", state.RootHex[:32]+"...")
 
 	t.Log("=== proof-based flow PASS ===")
 }
@@ -401,10 +408,12 @@ func TestE2E_StateV2KeyLookup(t *testing.T) {
 		t.Fatalf("invite bob: %v", err)
 	}
 
-	// Bob can look up his sealed key via Poseidon hash.
-	bobHash, err := merkle.LeafHash(g.ID, bob.PubKeyB64())
+	// Bob can look up his sealed key via the V2 commitment-based Poseidon hash.
+	// Both users registered with ZK commitments, so uploadState sealed keys
+	// using LeafHashV2(guildID, commitment) instead of the legacy pubkey hash.
+	bobHash, err := merkle.LeafHashV2(g.ID, bob.Identity.ZKCommitment)
 	if err != nil {
-		t.Fatalf("compute bob hash: %v", err)
+		t.Fatalf("compute bob v2 hash: %v", err)
 	}
 	hashHex := fmt.Sprintf("%x", bobHash)
 

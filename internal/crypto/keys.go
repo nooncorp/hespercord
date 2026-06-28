@@ -7,21 +7,29 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"fmt"
+	"math/big"
 
 	"filippo.io/edwards25519"
 	"golang.org/x/crypto/curve25519"
 )
 
-// Identity holds an Ed25519 keypair and its derived X25519 keypair.
+// Identity holds an Ed25519 keypair and its derived X25519 keypair,
+// plus ZK-specific fields for sealed sender proofs.
 type Identity struct {
 	EdPriv ed25519.PrivateKey
 	EdPub  ed25519.PublicKey
 	XPriv  [32]byte // X25519 private key (derived from Ed25519)
 	XPub   [32]byte // X25519 public key  (derived from Ed25519)
+
+	// ZK identity fields (Semaphore-style).
+	// ZKSecret is derived deterministically from the Ed25519 seed and is
+	// never transmitted. ZKCommitment = Poseidon(ZKSecret) and is public.
+	ZKSecret     *big.Int
+	ZKCommitment *big.Int
 }
 
 // GenerateIdentity creates a new Ed25519 keypair and derives the
-// corresponding X25519 keypair for key agreement.
+// corresponding X25519 keypair and ZK identity commitment for key agreement.
 func GenerateIdentity() (*Identity, error) {
 	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -32,7 +40,36 @@ func GenerateIdentity() (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{EdPriv: edPriv, EdPub: edPub, XPriv: xPriv, XPub: xPub}, nil
+	id := &Identity{EdPriv: edPriv, EdPub: edPub, XPriv: xPriv, XPub: xPub}
+	if err := id.deriveZK(); err != nil {
+		return nil, err
+	}
+	return id, nil
+}
+
+// deriveZK populates ZKSecret and ZKCommitment from the Ed25519 seed.
+// Called after the Ed25519 keypair is known.
+func (id *Identity) deriveZK() error {
+	secret, err := DeriveIdentitySecret(id.EdPriv.Seed())
+	if err != nil {
+		return fmt.Errorf("derive ZK identity secret: %w", err)
+	}
+	commitment, err := IdentityCommitment(secret)
+	if err != nil {
+		return fmt.Errorf("derive ZK identity commitment: %w", err)
+	}
+	id.ZKSecret = secret
+	id.ZKCommitment = commitment
+	return nil
+}
+
+// ZKCommitmentHex returns the identity commitment as a hex string suitable
+// for storage and transmission.
+func (id *Identity) ZKCommitmentHex() string {
+	if id.ZKCommitment == nil {
+		return ""
+	}
+	return id.ZKCommitment.Text(16)
 }
 
 // PubKeyBase64 returns the base64-encoded Ed25519 public key.
