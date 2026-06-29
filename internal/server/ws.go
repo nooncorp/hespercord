@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"log"
+	"math/big"
 	"net/http"
 	"sync"
 
@@ -118,7 +119,8 @@ func (c *WSClient) readPump() {
 }
 
 // verifySubscribe checks membership for a WS subscribe request.
-// Tries sealed sender proof first, then falls back to legacy membership proof.
+// Tries sealed sender proof first, then falls back to commitment-based
+// membership proof.
 func (h *WSHub) verifySubscribe(guildID, pubKey, proofB64 string) *guildSub {
 	// No guild state configured — allow all (backward compatible).
 	if h.gs == nil {
@@ -143,7 +145,26 @@ func (h *WSHub) verifySubscribe(guildID, pubKey, proofB64 string) *guildSub {
 	var ssp protocol.SealedSenderProof
 	if jsonErr := json.Unmarshal(proofJSON, &ssp); jsonErr == nil && ssp.Proof != nil {
 		if zkverify.IsReady() && ssp.GuildID == guildID &&
-			(ssp.Epoch == epoch || ssp.Epoch == epoch-1) {
+			(ssp.Epoch == epoch || ssp.Epoch == epoch-1) &&
+			len(ssp.PublicSignals) >= 4 {
+			// SECURITY: Verify the Merkle root from the cryptographically verified
+			// public signals matches the guild's stored root. Without this check,
+			// a proof valid for Guild X could be replayed to subscribe to Guild Y.
+			storedRoot := merkle.RootFromBytes(rootBytes)
+			rootFromSignal := new(big.Int)
+			rootFromSignal.SetString(ssp.PublicSignals[1], 10)
+			if rootFromSignal.Cmp(storedRoot) != 0 {
+				return nil
+			}
+
+			// Verify the guild ID from public signals matches the requested guild.
+			guildIdFE := merkle.BytesToFieldElement([]byte(guildID))
+			guildIdFromSignal := new(big.Int)
+			guildIdFromSignal.SetString(ssp.PublicSignals[2], 10)
+			if guildIdFromSignal.Cmp(guildIdFE) != 0 {
+				return nil
+			}
+
 			if err := zkverify.VerifyProof(ssp.Proof, ssp.PublicSignals); err == nil {
 				return &guildSub{epoch: epoch}
 			}
@@ -151,7 +172,7 @@ func (h *WSHub) verifySubscribe(guildID, pubKey, proofB64 string) *guildSub {
 		return nil
 	}
 
-	// Fall back to legacy membership proof.
+	// Commitment-based membership proof.
 	var proof merkle.MembershipProof
 	if err := json.Unmarshal(proofJSON, &proof); err != nil {
 		return nil

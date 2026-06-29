@@ -209,11 +209,6 @@ func (d *DB) UserExistsByPubKey(pub string) bool {
 	return n > 0
 }
 
-// RegisterUser implements Storage for CLI clients (no Discord SSO).
-func (d *DB) RegisterUser(name, pubKey string) *protocol.User {
-	return d.RegisterUserWithCommitment(name, pubKey, "")
-}
-
 // RegisterUserWithCommitment registers a user and stores their ZK identity commitment.
 func (d *DB) RegisterUserWithCommitment(name, pubKey, identityCommitment string) *protocol.User {
 	d.db.Exec(
@@ -524,18 +519,6 @@ func (d *DB) RecordNullifier(guildID, nullifier, nullifierScope string) (int, er
 	d.db.QueryRow(
 		`SELECT msg_count FROM nullifier_usage WHERE nullifier = ? AND nullifier_scope = ? AND guild_id = ?`,
 		nullifier, nullifierScope, guildID).Scan(&count)
-	return count, nil
-}
-
-// CheckNullifierRate returns the current usage count for a (nullifier, scope, guild) tuple.
-func (d *DB) CheckNullifierRate(guildID, nullifier, nullifierScope string) (int, error) {
-	var count int
-	err := d.db.QueryRow(
-		`SELECT COALESCE(msg_count, 0) FROM nullifier_usage WHERE nullifier = ? AND nullifier_scope = ? AND guild_id = ?`,
-		nullifier, nullifierScope, guildID).Scan(&count)
-	if err != nil {
-		return 0, nil // not found = 0
-	}
 	return count, nil
 }
 

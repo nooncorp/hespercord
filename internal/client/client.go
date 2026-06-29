@@ -45,8 +45,8 @@ func (c *HTTPClient) SetMembershipProof(proofB64 string) {
 }
 
 // SetSealedSenderProof sets the base64-encoded sealed sender proof for
-// anonymous guild-scoped requests. When set, doJSONSealed sends only
-// X-Sealed-Sender (no X-PubKey, no X-Signature, no X-Membership-Proof).
+// anonymous guild-scoped requests. When set and the request targets a
+// guild-scoped endpoint, only X-Sealed-Sender is sent (no identity headers).
 func (c *HTTPClient) SetSealedSenderProof(proofB64 string) {
 	c.sealedSenderProof = proofB64
 }
@@ -55,10 +55,18 @@ func (c *HTTPClient) SetSealedSenderProof(proofB64 string) {
 // generic helpers
 // ---------------------------------------------------------------------------
 
-// doRequest is the shared HTTP helper. When sealed=true and a sealed sender
-// proof is available, only X-Sealed-Sender is sent (no identity headers).
-// When sealed=false, legacy auth headers are sent.
-func (c *HTTPClient) doRequest(method, path string, body any, dst any, sealed bool) error {
+// isGuildScopedPath returns true for paths that target a specific guild
+// (e.g. /api/guilds/{id}/...). The create-guild endpoint (/api/guilds)
+// is NOT guild-scoped and always requires identity auth.
+func isGuildScopedPath(path string) bool {
+	parts := strings.SplitN(path, "/api/guilds/", 2)
+	return len(parts) == 2 && parts[1] != ""
+}
+
+// doRequest is the shared HTTP helper. For guild-scoped paths, it
+// automatically uses sealed sender auth when a proof is available.
+// Non-guild paths always use legacy identity auth.
+func (c *HTTPClient) doRequest(method, path string, body any, dst any) error {
 	var bodyBytes []byte
 	if body != nil {
 		var err error
@@ -79,7 +87,7 @@ func (c *HTTPClient) doRequest(method, path string, body any, dst any, sealed bo
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	if sealed && c.sealedSenderProof != "" {
+	if c.sealedSenderProof != "" && isGuildScopedPath(path) {
 		// Sealed sender: only send the ZK proof, no identity headers.
 		req.Header.Set("X-Sealed-Sender", c.sealedSenderProof)
 	} else {
@@ -91,7 +99,7 @@ func (c *HTTPClient) doRequest(method, path string, body any, dst any, sealed bo
 				req.Header.Set("X-Signature", base64.StdEncoding.EncodeToString(sig))
 			}
 		}
-		if c.membershipProof != "" && strings.Contains(path, "/api/guilds/") {
+		if c.membershipProof != "" && isGuildScopedPath(path) {
 			req.Header.Set("X-Membership-Proof", c.membershipProof)
 		}
 	}
@@ -122,20 +130,12 @@ func (c *HTTPClient) doRequest(method, path string, body any, dst any, sealed bo
 }
 
 func (c *HTTPClient) doJSON(method, path string, body any, dst any) error {
-	return c.doRequest(method, path, body, dst, false)
-}
-
-func (c *HTTPClient) doJSONSealed(method, path string, body any, dst any) error {
-	return c.doRequest(method, path, body, dst, true)
+	return c.doRequest(method, path, body, dst)
 }
 
 // ---------------------------------------------------------------------------
 // Users
 // ---------------------------------------------------------------------------
-
-func (c *HTTPClient) Register(name, pubKey string) (*protocol.User, error) {
-	return c.RegisterWithCommitment(name, pubKey, "")
-}
 
 func (c *HTTPClient) RegisterWithCommitment(name, pubKey, identityCommitment string) (*protocol.User, error) {
 	var u protocol.User
@@ -163,7 +163,7 @@ func (c *HTTPClient) CreateGuild(name string) (*protocol.GuildResponse, error) {
 
 func (c *HTTPClient) GetGuild(id string) (*protocol.GuildResponse, error) {
 	var g protocol.GuildResponse
-	err := c.doJSONSealed("GET", "/api/guilds/"+id, nil, &g)
+	err := c.doJSON("GET", "/api/guilds/"+id, nil, &g)
 	return &g, err
 }
 
@@ -173,7 +173,7 @@ func (c *HTTPClient) GetGuild(id string) (*protocol.GuildResponse, error) {
 
 func (c *HTTPClient) SendMessage(guildID string, req protocol.SendMessageRequest) (*protocol.MessageEnvelope, error) {
 	var env protocol.MessageEnvelope
-	err := c.doJSONSealed("POST", "/api/guilds/"+guildID+"/messages", req, &env)
+	err := c.doJSON("POST", "/api/guilds/"+guildID+"/messages", req, &env)
 	return &env, err
 }
 
@@ -183,7 +183,7 @@ func (c *HTTPClient) GetMessages(guildID string, after time.Time) ([]protocol.Me
 		path += "?after=" + url.QueryEscape(after.Format(time.RFC3339Nano))
 	}
 	var msgs []protocol.MessageEnvelope
-	err := c.doJSONSealed("GET", path, nil, &msgs)
+	err := c.doJSON("GET", path, nil, &msgs)
 	return msgs, err
 }
 
@@ -210,12 +210,12 @@ func (c *HTTPClient) GetGuildsBlob() (string, error) {
 // ---------------------------------------------------------------------------
 
 func (c *HTTPClient) UpdateState(guildID string, req protocol.UpdateStateRequest) error {
-	return c.doJSONSealed("POST", "/api/guilds/"+guildID+"/state", req, nil)
+	return c.doJSON("POST", "/api/guilds/"+guildID+"/state", req, nil)
 }
 
 func (c *HTTPClient) GetState(guildID string) (*protocol.GuildStateResponse, error) {
 	var resp protocol.GuildStateResponse
-	err := c.doJSONSealed("GET", "/api/guilds/"+guildID+"/state", nil, &resp)
+	err := c.doJSON("GET", "/api/guilds/"+guildID+"/state", nil, &resp)
 	return &resp, err
 }
 
@@ -224,6 +224,6 @@ func (c *HTTPClient) GetKeysV2(guildID, recipientHash string) ([]protocol.Sealed
 	var resp struct {
 		Keys []protocol.SealedKeyV2 `json:"keys"`
 	}
-	err := c.doJSONSealed("GET", path, nil, &resp)
+	err := c.doJSON("GET", path, nil, &resp)
 	return resp.Keys, err
 }

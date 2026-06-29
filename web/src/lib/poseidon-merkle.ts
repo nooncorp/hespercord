@@ -4,6 +4,9 @@
  *
  * This module must produce identical outputs to the Go implementation
  * at internal/merkle/poseidon_tree.go for the same inputs.
+ *
+ * All trees are commitment-based: leaves are Poseidon(guildId, identityCommitment)
+ * where identityCommitment = Poseidon(identitySecret).
  */
 
 // @ts-expect-error circomlibjs has no types
@@ -46,13 +49,12 @@ async function poseidonHash2(a: bigint, b: bigint): Promise<bigint> {
 }
 
 /**
- * Compute the leaf hash: Poseidon(guildIdFE, memberPubFE).
+ * Compute the leaf hash: Poseidon(guildIdFE, identityCommitment).
  * Domain-separated by guild_id to prevent cross-guild proof reuse.
  */
-export async function leafHash(guildId: string, memberPub: string): Promise<bigint> {
+export async function leafHash(guildId: string, identityCommitment: bigint): Promise<bigint> {
   const gFE = bytesToFieldElement(new TextEncoder().encode(guildId))
-  const mFE = bytesToFieldElement(new TextEncoder().encode(memberPub))
-  return poseidonHash2(gFE, mFE)
+  return poseidonHash2(gFE, identityCommitment)
 }
 
 export interface PoseidonMerkleTree {
@@ -64,29 +66,29 @@ export interface PoseidonMerkleTree {
 export interface MembershipProof {
   guild_id: string
   member_pub: string
-  leaf_hash: string      // hex
-  siblings: string[]     // hex array
+  identity_commitment: string  // hex
+  leaf_hash: string            // hex
+  siblings: string[]           // hex array
   path_bits: boolean[]
-  root: string           // hex
+  root: string                 // hex
   epoch: number
 }
 
 /**
- * Build a Poseidon Merkle tree from a guild's member list.
- * Members are base64-encoded Ed25519 public keys.
+ * Build a Poseidon Merkle tree from a guild's identity commitments.
+ * Each commitment is Poseidon(identitySecret) for one guild member.
  */
-export async function buildTree(guildId: string, members: string[]): Promise<PoseidonMerkleTree> {
-  if (members.length === 0) {
+export async function buildTree(guildId: string, commitments: bigint[]): Promise<PoseidonMerkleTree> {
+  if (commitments.length === 0) {
     return { root: 0n, leaves: [], layers: [] }
   }
 
   const gFE = bytesToFieldElement(new TextEncoder().encode(guildId))
 
-  // Compute leaf hashes: Poseidon(guild_id_fe, member_pub_fe)
+  // Compute leaf hashes: Poseidon(guild_id_fe, commitment)
   const leaves: bigint[] = []
-  for (const m of members) {
-    const mFE = bytesToFieldElement(new TextEncoder().encode(m))
-    leaves.push(await poseidonHash2(gFE, mFE))
+  for (const c of commitments) {
+    leaves.push(await poseidonHash2(gFE, c))
   }
 
   // Sort by numeric value (matches Go's sort.Slice with Cmp).
@@ -115,15 +117,17 @@ export async function buildTree(guildId: string, members: string[]): Promise<Pos
 }
 
 /**
- * Generate a Merkle inclusion proof for the given member.
+ * Generate a Merkle inclusion proof for a member identified by their
+ * identity commitment.
  */
 export async function prove(
   tree: PoseidonMerkleTree,
   guildId: string,
+  identityCommitment: bigint,
   memberPub: string,
   epoch: number
 ): Promise<MembershipProof> {
-  const leaf = await leafHash(guildId, memberPub)
+  const leaf = await leafHash(guildId, identityCommitment)
 
   // Find leaf index in the first (padded) layer.
   let idx = -1
@@ -131,7 +135,7 @@ export async function prove(
     idx = tree.layers[0].findIndex(l => l === leaf)
   }
   if (idx < 0) {
-    throw new Error('member not in tree')
+    throw new Error('commitment not in tree')
   }
 
   const siblings: bigint[] = []
@@ -152,6 +156,7 @@ export async function prove(
   return {
     guild_id: guildId,
     member_pub: memberPub,
+    identity_commitment: identityCommitment.toString(16),
     leaf_hash: leaf.toString(16),
     siblings: siblings.map(s => s.toString(16)),
     path_bits: pathBits,
@@ -164,8 +169,8 @@ export async function prove(
  * Verify a membership proof against an expected root.
  */
 export async function verify(proof: MembershipProof, expectedRoot: bigint): Promise<boolean> {
-  // Recompute leaf hash.
-  const leaf = await leafHash(proof.guild_id, proof.member_pub)
+  const commitment = BigInt('0x' + proof.identity_commitment)
+  const leaf = await leafHash(proof.guild_id, commitment)
   if (leaf.toString(16) !== proof.leaf_hash) {
     return false
   }

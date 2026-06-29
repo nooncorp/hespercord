@@ -19,6 +19,7 @@ import {
   type PoseidonMerkleTree,
   type MembershipProof,
 } from '../lib/poseidon-merkle'
+import { deriveIdentityCommitment } from '../lib/crypto'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { useAuthStore } from './auth'
 import { wsClient } from '../lib/ws'
@@ -45,6 +46,7 @@ interface GuildState {
   merkleTrees: Record<string, PoseidonMerkleTree> // guildId -> tree
   guildMembers: Record<string, string[]> // guildId -> member pubkeys
   guildEpochs: Record<string, number> // guildId -> current epoch
+  commitmentsByPub: Record<string, string> // pubKeyB64 -> hex identity commitment
 
   loadGuilds: () => Promise<void>
   selectGuild: (id: string) => void
@@ -73,6 +75,20 @@ async function updateGuildsBlob(guildEpochs: Record<string, number>) {
   } catch { /* best-effort */ }
 }
 
+/** Resolve commitments for all members. Returns [commitments, allOk]. */
+function resolveCommitments(
+  members: string[],
+  commitmentsByPub: Record<string, string>
+): [bigint[], boolean] {
+  const result: bigint[] = []
+  for (const m of members) {
+    const hex = commitmentsByPub[m]
+    if (!hex) return [[], false]
+    result.push(BigInt('0x' + hex))
+  }
+  return [result, true]
+}
+
 export const useGuildStore = create<GuildState>((set, get) => ({
   guilds: [],
   selectedGuildId: null,
@@ -84,6 +100,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
   merkleTrees: {},
   guildMembers: {},
   guildEpochs: {},
+  commitmentsByPub: {},
 
   loadGuilds: async () => {
     const identity = useAuthStore.getState().identity
@@ -142,13 +159,21 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     const guildKey = generateGuildKey()
 
     const myPub = toBase64(identity.edPub)
+    const myCommitment = await deriveIdentityCommitment(identity.edPrivSeed)
     const members = [myPub]
+    const commitments = [myCommitment]
 
-    // Build Poseidon Merkle tree and upload encrypted state.
-    const tree = await buildTree(guild.id, members)
-    const recipientHash = (await leafHash(guild.id, myPub)).toString(16)
+    // Build commitment-based Poseidon Merkle tree and upload encrypted state.
+    const tree = await buildTree(guild.id, commitments)
+    const recipientHash = (await leafHash(guild.id, myCommitment)).toString(16)
 
-    const stateBlob = JSON.stringify({ members, epoch: 1, guild_key_epoch: 1 })
+    const commitmentMap: Record<string, string> = { [myPub]: myCommitment.toString(16) }
+    const stateBlob = JSON.stringify({
+      members,
+      epoch: 1,
+      guild_key_epoch: 1,
+      commitments: commitmentMap,
+    })
     const encryptedBlob = encryptMessage(guildKey, new TextEncoder().encode(stateBlob))
 
     const sealedV2: api.SealedKeyV2 = {
@@ -170,6 +195,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
       merkleTrees: { ...get().merkleTrees, [guild.id]: tree },
       guildMembers: { ...get().guildMembers, [guild.id]: members },
       guildEpochs: { ...get().guildEpochs, [guild.id]: 1 },
+      commitmentsByPub: { ...get().commitmentsByPub, ...commitmentMap },
     })
 
     const generalId = channelId(guild.id, 'general')
@@ -216,24 +242,28 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     const newEpoch = currentEpoch + 1
 
     try {
-      const tree = await buildTree(guildId, newMembers)
+      const [commitments, allOk] = resolveCommitments(newMembers, get().commitmentsByPub)
+      if (!allOk) throw new Error('Not all members have identity commitments')
+
+      const tree = await buildTree(guildId, commitments)
 
       // Generate proof for ourselves against the current tree.
+      const myCommitment = await deriveIdentityCommitment(identity.edPrivSeed)
       let proofData: MembershipProof | null = null
       const oldTree = get().merkleTrees[guildId]
       if (oldTree) {
         try {
-          proofData = await prove(oldTree, guildId, toBase64(identity.edPub), currentEpoch)
+          proofData = await prove(oldTree, guildId, myCommitment, toBase64(identity.edPub), currentEpoch)
         } catch { /* no proof available */ }
       }
 
-      // Seal key for all members.
+      // Seal key for all members using commitment-based recipient hash.
       const sealedKeys: api.SealedKeyV2[] = []
-      for (const member of newMembers) {
+      for (let i = 0; i < newMembers.length; i++) {
         try {
-          const memberXPub = edPublicToX25519(fromBase64(member))
+          const memberXPub = edPublicToX25519(fromBase64(newMembers[i]))
           const s = sealKey(guildKey, identity.xPriv, memberXPub)
-          const hash = (await leafHash(guildId, member)).toString(16)
+          const hash = (await leafHash(guildId, commitments[i])).toString(16)
           sealedKeys.push({
             recipient_hash: hash,
             sealed_key_b64: toBase64(s),
@@ -243,7 +273,16 @@ export const useGuildStore = create<GuildState>((set, get) => ({
         } catch { /* skip invalid member */ }
       }
 
-      const stateBlob = JSON.stringify({ members: newMembers, epoch: newEpoch, guild_key_epoch: newEpoch })
+      const commitmentMap: Record<string, string> = {}
+      for (let i = 0; i < newMembers.length; i++) {
+        commitmentMap[newMembers[i]] = commitments[i].toString(16)
+      }
+      const stateBlob = JSON.stringify({
+        members: newMembers,
+        epoch: newEpoch,
+        guild_key_epoch: newEpoch,
+        commitments: commitmentMap,
+      })
       const encryptedBlob = encryptMessage(guildKey, new TextEncoder().encode(stateBlob))
 
       await api.updateState(guildId, {
@@ -259,6 +298,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
         merkleTrees: { ...get().merkleTrees, [guildId]: tree },
         guildMembers: { ...get().guildMembers, [guildId]: newMembers },
         guildEpochs: newEpochs,
+        commitmentsByPub: { ...get().commitmentsByPub, ...commitmentMap },
       })
       updateGuildsBlob(newEpochs)
     } catch { /* state update is best-effort */ }
@@ -279,24 +319,28 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     const newEpoch = currentEpoch + 1
 
     // Generate proof against current tree.
+    const myCommitment = await deriveIdentityCommitment(identity.edPrivSeed)
     let proofData: MembershipProof | null = null
     const oldTree = get().merkleTrees[guildId]
     if (oldTree) {
       try {
-        proofData = await prove(oldTree, guildId, toBase64(identity.edPub), currentEpoch)
+        proofData = await prove(oldTree, guildId, myCommitment, toBase64(identity.edPub), currentEpoch)
       } catch { /* no proof available */ }
     }
 
-    // Build new tree (without kicked member).
-    const tree = await buildTree(guildId, newMembers)
+    const [commitments, allOk] = resolveCommitments(newMembers, get().commitmentsByPub)
+    if (!allOk) throw new Error('Not all members have identity commitments')
 
-    // Seal new key for all remaining members.
+    // Build new tree (without kicked member).
+    const tree = await buildTree(guildId, commitments)
+
+    // Seal new key for all remaining members using commitment-based hash.
     const sealedKeys: api.SealedKeyV2[] = []
-    for (const member of newMembers) {
+    for (let i = 0; i < newMembers.length; i++) {
       try {
-        const memberXPub = edPublicToX25519(fromBase64(member))
+        const memberXPub = edPublicToX25519(fromBase64(newMembers[i]))
         const s = sealKey(newKey, identity.xPriv, memberXPub)
-        const hash = (await leafHash(guildId, member)).toString(16)
+        const hash = (await leafHash(guildId, commitments[i])).toString(16)
         sealedKeys.push({
           recipient_hash: hash,
           sealed_key_b64: toBase64(s),
@@ -307,7 +351,16 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     }
 
     // Encrypt state blob with NEW key.
-    const stateBlob = JSON.stringify({ members: newMembers, epoch: newEpoch, guild_key_epoch: newEpoch })
+    const commitmentMap: Record<string, string> = {}
+    for (let i = 0; i < newMembers.length; i++) {
+      commitmentMap[newMembers[i]] = commitments[i].toString(16)
+    }
+    const stateBlob = JSON.stringify({
+      members: newMembers,
+      epoch: newEpoch,
+      guild_key_epoch: newEpoch,
+      commitments: commitmentMap,
+    })
     const encryptedBlob = encryptMessage(newKey, new TextEncoder().encode(stateBlob))
 
     await api.updateState(guildId, {
@@ -328,6 +381,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
         ...get().guildKeysByEpoch,
         [guildId]: { ...get().guildKeysByEpoch[guildId], [newEpoch]: newKey },
       },
+      commitmentsByPub: { ...get().commitmentsByPub, ...commitmentMap },
     })
     updateGuildsBlob(newEpochs)
   },
@@ -336,11 +390,11 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     const identity = useAuthStore.getState().identity
     if (!identity) return
 
-    // Fetch v2 keys and unseal guild key(s).
+    // Fetch keys using commitment-based recipient hash.
     if (!get().guildKeys[guildId]) {
       try {
-        const myPub = toBase64(identity.edPub)
-        const hash = (await leafHash(guildId, myPub)).toString(16)
+        const myCommitment = await deriveIdentityCommitment(identity.edPrivSeed)
+        const hash = (await leafHash(guildId, myCommitment)).toString(16)
         const { keys } = await api.getKeysV2(guildId, hash)
         for (const k of keys || []) {
           if (!k.sealer_pub) continue
@@ -368,7 +422,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     const guildKey = get().guildKeys[guildId]
     if (!guildKey) return
 
-    // Fetch and decrypt state blob to get member list.
+    // Fetch and decrypt state blob to get member list and commitments.
     try {
       const state = await api.getState(guildId)
       const encryptedBlob = fromBase64(state.encrypted_blob_b64)
@@ -389,15 +443,28 @@ export const useGuildStore = create<GuildState>((set, get) => ({
 
       const blob = JSON.parse(new TextDecoder().decode(plaintext))
       if (blob.members) {
-        const tree = await buildTree(guildId, blob.members)
+        // Populate commitment cache from blob.
+        const newCommitments: Record<string, string> = { ...get().commitmentsByPub }
+        if (blob.commitments) {
+          for (const [pub, comm] of Object.entries(blob.commitments)) {
+            if (comm) newCommitments[pub] = comm as string
+          }
+        }
+
+        const [commitments, allOk] = resolveCommitments(blob.members, newCommitments)
+        if (!allOk) return
+
+        const tree = await buildTree(guildId, commitments)
         set({
           guildMembers: { ...get().guildMembers, [guildId]: blob.members },
           guildEpochs: { ...get().guildEpochs, [guildId]: state.epoch },
           merkleTrees: { ...get().merkleTrees, [guildId]: tree },
+          commitmentsByPub: newCommitments,
         })
 
         try {
-          const proof = await prove(tree, guildId, toBase64(identity.edPub), state.epoch)
+          const myCommitment = await deriveIdentityCommitment(identity.edPrivSeed)
+          const proof = await prove(tree, guildId, myCommitment, toBase64(identity.edPub), state.epoch)
           const encodedProof = encodeProof(proof)
           api.setMembershipProof(encodedProof)
           wsClient.subscribe(guildId, encodedProof)
@@ -423,10 +490,10 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     const identity = useAuthStore.getState().identity
     if (!identity) return
 
-    // Fetch latest v2 keys to get new epoch key.
+    // Fetch latest keys to get new epoch key.
     try {
-      const myPub = toBase64(identity.edPub)
-      const hash = (await leafHash(guildId, myPub)).toString(16)
+      const myCommitment = await deriveIdentityCommitment(identity.edPrivSeed)
+      const hash = (await leafHash(guildId, myCommitment)).toString(16)
       const { keys } = await api.getKeysV2(guildId, hash)
       for (const k of keys || []) {
         if (!k.sealer_pub) continue
@@ -475,15 +542,28 @@ export const useGuildStore = create<GuildState>((set, get) => ({
 
       const blob = JSON.parse(new TextDecoder().decode(plaintext))
       if (blob.members) {
-        const tree = await buildTree(guildId, blob.members)
+        // Populate commitment cache from blob.
+        const newCommitments: Record<string, string> = { ...get().commitmentsByPub }
+        if (blob.commitments) {
+          for (const [pub, comm] of Object.entries(blob.commitments)) {
+            if (comm) newCommitments[pub] = comm as string
+          }
+        }
+
+        const [commitments, allOk] = resolveCommitments(blob.members, newCommitments)
+        if (!allOk) return
+
+        const tree = await buildTree(guildId, commitments)
         set({
           guildMembers: { ...get().guildMembers, [guildId]: blob.members },
           guildEpochs: { ...get().guildEpochs, [guildId]: state.epoch },
           merkleTrees: { ...get().merkleTrees, [guildId]: tree },
+          commitmentsByPub: newCommitments,
         })
 
         try {
-          const proof = await prove(tree, guildId, toBase64(identity.edPub), state.epoch)
+          const myCommitment = await deriveIdentityCommitment(identity.edPrivSeed)
+          const proof = await prove(tree, guildId, myCommitment, toBase64(identity.edPub), state.epoch)
           const encodedProof = encodeProof(proof)
           api.setMembershipProof(encodedProof)
           wsClient.subscribe(guildId, encodedProof)

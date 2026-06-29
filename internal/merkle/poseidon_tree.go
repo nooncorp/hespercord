@@ -46,13 +46,12 @@ func BytesToFieldElement(b []byte) *big.Int {
 	return n.Mod(n, FieldPrime)
 }
 
-// LeafHash computes the Poseidon hash of (guildID, memberPub) where both
-// are converted from their string representations to field elements.
-// This domain-separates leaves by guild to prevent cross-guild proof reuse.
-func LeafHash(guildID, memberPub string) (*big.Int, error) {
+// LeafHash computes Poseidon(guildID_fe, identityCommitment) for use in
+// sealed-sender Merkle trees. The identity commitment is Poseidon(identitySecret)
+// and is public; the secret is never stored on the server.
+func LeafHash(guildID string, identityCommitment *big.Int) (*big.Int, error) {
 	gFE := BytesToFieldElement([]byte(guildID))
-	mFE := BytesToFieldElement([]byte(memberPub))
-	return poseidon.Hash([]*big.Int{gFE, mFE})
+	return poseidon.Hash([]*big.Int{gFE, identityCommitment})
 }
 
 // PoseidonMerkleTree holds the full tree for proof generation.
@@ -62,79 +61,10 @@ type PoseidonMerkleTree struct {
 	Layers [][]*big.Int // each layer is padded to even length; last layer is the root
 }
 
-// BuildTree builds a Poseidon Merkle tree from a guild's member list.
-// Members are base64-encoded Ed25519 public keys.
-// Returns a tree whose root commits to the set without revealing members.
-func BuildTree(guildID string, members []string) (*PoseidonMerkleTree, error) {
-	if len(members) == 0 {
-		return &PoseidonMerkleTree{Root: big.NewInt(0)}, nil
-	}
-
-	gFE := BytesToFieldElement([]byte(guildID))
-
-	// Compute leaf hashes: Poseidon(guild_id_fe, member_pub_fe)
-	leaves := make([]*big.Int, len(members))
-	for i, m := range members {
-		mFE := BytesToFieldElement([]byte(m))
-		h, err := poseidon.Hash([]*big.Int{gFE, mFE})
-		if err != nil {
-			return nil, fmt.Errorf("leaf hash %d: %w", i, err)
-		}
-		leaves[i] = h
-	}
-
-	// Sort leaf hashes by numeric value (equivalent to lexicographic on
-	// zero-padded 32-byte big-endian representations).
-	sort.Slice(leaves, func(i, j int) bool {
-		return leaves[i].Cmp(leaves[j]) < 0
-	})
-
-	// Build tree bottom-up.
-	var layers [][]*big.Int
-	current := copyBigInts(leaves)
-
-	for len(current) > 1 {
-		// Pad to even by duplicating last element.
-		if len(current)%2 != 0 {
-			current = append(current, new(big.Int).Set(current[len(current)-1]))
-		}
-		layers = append(layers, current)
-
-		next := make([]*big.Int, len(current)/2)
-		for i := 0; i < len(current); i += 2 {
-			h, err := poseidon.Hash([]*big.Int{current[i], current[i+1]})
-			if err != nil {
-				return nil, fmt.Errorf("internal hash: %w", err)
-			}
-			next[i/2] = h
-		}
-		current = next
-	}
-	layers = append(layers, current) // root layer
-
-	return &PoseidonMerkleTree{
-		Root:   current[0],
-		Leaves: leaves,
-		Layers: layers,
-	}, nil
-}
-
-// ---------------------------------------------------------------------------
-// V2 tree: identity-commitment-based leaves (for sealed sender)
-// ---------------------------------------------------------------------------
-
-// LeafHashV2 computes Poseidon(guildID_fe, identityCommitment) for use in
-// sealed-sender Merkle trees. The identity commitment is Poseidon(identitySecret)
-// and is public; the secret is never stored on the server.
-func LeafHashV2(guildID string, identityCommitment *big.Int) (*big.Int, error) {
-	gFE := BytesToFieldElement([]byte(guildID))
-	return poseidon.Hash([]*big.Int{gFE, identityCommitment})
-}
-
-// BuildTreeV2 builds a Poseidon Merkle tree from a list of identity commitments.
+// BuildTree builds a Poseidon Merkle tree from a list of identity commitments.
 // Each commitment is Poseidon(identitySecret) for one guild member.
-// The tree structure is identical to BuildTree; only the leaf computation differs.
-func BuildTreeV2(guildID string, commitments []*big.Int) (*PoseidonMerkleTree, error) {
+// Returns a tree whose root commits to the set without revealing members.
+func BuildTree(guildID string, commitments []*big.Int) (*PoseidonMerkleTree, error) {
 	if len(commitments) == 0 {
 		return &PoseidonMerkleTree{Root: big.NewInt(0)}, nil
 	}
@@ -182,10 +112,10 @@ func BuildTreeV2(guildID string, commitments []*big.Int) (*PoseidonMerkleTree, e
 	}, nil
 }
 
-// ProveV2 generates a Merkle inclusion proof for a member identified by their
-// identity commitment rather than their public key. Used with BuildTreeV2.
-func ProveV2(tree *PoseidonMerkleTree, guildID string, identityCommitment *big.Int, epoch int) (*MembershipProofV2, error) {
-	leaf, err := LeafHashV2(guildID, identityCommitment)
+// Prove generates a Merkle inclusion proof for a member identified by their
+// identity commitment. Used with BuildTree.
+func Prove(tree *PoseidonMerkleTree, guildID string, identityCommitment *big.Int, epoch int) (*MembershipProof, error) {
+	leaf, err := LeafHash(guildID, identityCommitment)
 	if err != nil {
 		return nil, fmt.Errorf("compute leaf hash: %w", err)
 	}
@@ -218,7 +148,7 @@ func ProveV2(tree *PoseidonMerkleTree, guildID string, identityCommitment *big.I
 		idx /= 2
 	}
 
-	return &MembershipProofV2{
+	return &MembershipProof{
 		GuildID:            guildID,
 		IdentityCommitment: identityCommitment,
 		LeafHash:           leaf,
@@ -257,11 +187,11 @@ func (t *PoseidonMerkleTree) NaturalDepth() int {
 	return len(t.Layers) - 1
 }
 
-// ProveV2Extended generates a depth-20 Merkle inclusion proof by first calling
-// ProveV2 for the natural tree, then padding siblings and pathBits to CircuitDepth.
+// ProveExtended generates a depth-20 Merkle inclusion proof by first calling
+// Prove for the natural tree, then padding siblings and pathBits to CircuitDepth.
 // The extended root is also computed so it matches what the server stores.
-func ProveV2Extended(tree *PoseidonMerkleTree, guildID string, commitment *big.Int, epoch int) (*MembershipProofV2, error) {
-	proof, err := ProveV2(tree, guildID, commitment, epoch)
+func ProveExtended(tree *PoseidonMerkleTree, guildID string, commitment *big.Int, epoch int) (*MembershipProof, error) {
+	proof, err := Prove(tree, guildID, commitment, epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -280,83 +210,84 @@ func ProveV2Extended(tree *PoseidonMerkleTree, guildID string, commitment *big.I
 	return proof, nil
 }
 
-// MembershipProofV2 is the Merkle path data used by the ZK prover.
-// It does not contain a member public key; the prover derives the
-// commitment from the private identity secret inside the ZK circuit.
-type MembershipProofV2 struct {
-	GuildID            string
-	IdentityCommitment *big.Int
-	LeafHash           *big.Int
-	Siblings           []*big.Int
-	PathBits           []bool
-	Root               *big.Int
-	Epoch              int
+// --------------------------------------------------------------------------
+// MembershipProof with JSON serialization (hex-encoded big.Int fields)
+// --------------------------------------------------------------------------
+
+// MembershipProof is the Merkle path data used by the ZK prover and for
+// legacy (non-sealed-sender) guild access verification.
+// The leaf hash is computed as Poseidon(guildID, identityCommitment).
+type MembershipProof struct {
+	GuildID            string     `json:"guild_id"`
+	MemberPub          string     `json:"member_pub,omitempty"` // pubkey of the member (for auth binding, not used in leaf hash)
+	IdentityCommitment *big.Int   `json:"-"`
+	LeafHash           *big.Int   `json:"-"`
+	Siblings           []*big.Int `json:"-"`
+	PathBits           []bool     `json:"path_bits"`
+	Root               *big.Int   `json:"-"`
+	Epoch              int        `json:"epoch"`
+
+	// JSON-friendly hex representations (populated by MarshalJSON).
+	IdentityCommitmentHex string   `json:"identity_commitment"`
+	LeafHashHex           string   `json:"leaf_hash"`
+	SiblingsHex           []string `json:"siblings"`
+	RootHex               string   `json:"root"`
 }
 
-// Prove generates a Merkle inclusion proof for the given member.
-func Prove(tree *PoseidonMerkleTree, guildID, memberPub string, epoch int) (*MembershipProof, error) {
-	leaf, err := LeafHash(guildID, memberPub)
-	if err != nil {
-		return nil, fmt.Errorf("compute leaf hash: %w", err)
-	}
+func (p *MembershipProof) MarshalJSON() ([]byte, error) {
+	type Alias MembershipProof
+	return json.Marshal(&struct {
+		IdentityCommitmentHex string   `json:"identity_commitment"`
+		LeafHashHex           string   `json:"leaf_hash"`
+		SiblingsHex           []string `json:"siblings"`
+		RootHex               string   `json:"root"`
+		*Alias
+	}{
+		IdentityCommitmentHex: bigIntToHex(p.IdentityCommitment),
+		LeafHashHex:           bigIntToHex(p.LeafHash),
+		SiblingsHex:           bigIntsToHex(p.Siblings),
+		RootHex:               bigIntToHex(p.Root),
+		Alias:                 (*Alias)(p),
+	})
+}
 
-	// Find leaf index in the (padded) first layer.
-	idx := -1
-	if len(tree.Layers) > 0 {
-		for i, l := range tree.Layers[0] {
-			if l.Cmp(leaf) == 0 {
-				idx = i
-				break
-			}
-		}
+func (p *MembershipProof) UnmarshalJSON(data []byte) error {
+	type Alias MembershipProof
+	aux := &struct {
+		IdentityCommitmentHex string   `json:"identity_commitment"`
+		LeafHashHex           string   `json:"leaf_hash"`
+		SiblingsHex           []string `json:"siblings"`
+		RootHex               string   `json:"root"`
+		*Alias
+	}{
+		Alias: (*Alias)(p),
 	}
-	if idx < 0 {
-		return nil, fmt.Errorf("member not in tree")
+	if err := json.Unmarshal(data, aux); err != nil {
+		return err
 	}
-
-	siblings := make([]*big.Int, 0, len(tree.Layers)-1)
-	pathBits := make([]bool, 0, len(tree.Layers)-1)
-
-	for layerIdx := 0; layerIdx < len(tree.Layers)-1; layerIdx++ {
-		layer := tree.Layers[layerIdx]
-		if idx%2 == 0 {
-			siblings = append(siblings, layer[idx+1])
-			pathBits = append(pathBits, false) // leaf is on left
-		} else {
-			siblings = append(siblings, layer[idx-1])
-			pathBits = append(pathBits, true) // leaf is on right
-		}
-		idx /= 2
+	p.IdentityCommitment = hexToBigInt(aux.IdentityCommitmentHex)
+	p.LeafHash = hexToBigInt(aux.LeafHashHex)
+	p.Root = hexToBigInt(aux.RootHex)
+	p.Siblings = make([]*big.Int, len(aux.SiblingsHex))
+	for i, s := range aux.SiblingsHex {
+		p.Siblings[i] = hexToBigInt(s)
 	}
-
-	return &MembershipProof{
-		GuildID:   guildID,
-		MemberPub: memberPub,
-		LeafHash:  leaf,
-		Siblings:  siblings,
-		PathBits:  pathBits,
-		Root:      tree.Root,
-		Epoch:     epoch,
-	}, nil
+	return nil
 }
 
 // Verify checks a membership proof against an expected root.
-// Returns true if the proof is valid.
-//
-// When proof.IdentityCommitmentHex is set, the leaf is computed as
-// Poseidon(guildID, commitment) (V2). Otherwise Poseidon(guildID, memberPub) (V1).
+// Returns true if the proof is valid. The leaf is always computed as
+// Poseidon(guildID, identityCommitment).
 func Verify(proof *MembershipProof, expectedRoot *big.Int) (bool, error) {
-	var leaf *big.Int
-	var err error
-
-	if proof.IdentityCommitmentHex != "" {
-		// V2 proof: leaf = Poseidon(guildID, commitment)
-		commitment := hexToBigInt(proof.IdentityCommitmentHex)
-		leaf, err = LeafHashV2(proof.GuildID, commitment)
-	} else {
-		// V1 proof: leaf = Poseidon(guildID, memberPub)
-		leaf, err = LeafHash(proof.GuildID, proof.MemberPub)
+	commitment := proof.IdentityCommitment
+	if commitment == nil && proof.IdentityCommitmentHex != "" {
+		commitment = hexToBigInt(proof.IdentityCommitmentHex)
 	}
+	if commitment == nil || commitment.Sign() == 0 {
+		return false, fmt.Errorf("no identity commitment in proof")
+	}
+
+	leaf, err := LeafHash(proof.GuildID, commitment)
 	if err != nil {
 		return false, fmt.Errorf("compute leaf hash: %w", err)
 	}
@@ -368,11 +299,9 @@ func Verify(proof *MembershipProof, expectedRoot *big.Int) (bool, error) {
 	for i, sibling := range proof.Siblings {
 		var left, right *big.Int
 		if proof.PathBits[i] {
-			// Leaf was on the right.
 			left = sibling
 			right = current
 		} else {
-			// Leaf was on the left.
 			left = current
 			right = sibling
 		}
@@ -383,67 +312,6 @@ func Verify(proof *MembershipProof, expectedRoot *big.Int) (bool, error) {
 	}
 
 	return current.Cmp(expectedRoot) == 0, nil
-}
-
-// --------------------------------------------------------------------------
-// MembershipProof with JSON serialization (hex-encoded big.Int fields)
-// --------------------------------------------------------------------------
-
-// MembershipProof contains the data needed to verify Merkle inclusion.
-type MembershipProof struct {
-	GuildID   string     `json:"guild_id"`
-	MemberPub string     `json:"member_pub"`
-	LeafHash  *big.Int   `json:"-"`
-	Siblings  []*big.Int `json:"-"`
-	PathBits  []bool     `json:"path_bits"`
-	Root      *big.Int   `json:"-"`
-	Epoch     int        `json:"epoch"`
-
-	// IdentityCommitmentHex, when set, indicates this is a V2 proof where the
-	// leaf hash is Poseidon(guildID, commitment) instead of Poseidon(guildID, memberPub).
-	IdentityCommitmentHex string `json:"identity_commitment,omitempty"`
-
-	// JSON-friendly hex representations (populated by MarshalJSON).
-	LeafHashHex  string   `json:"leaf_hash"`
-	SiblingsHex  []string `json:"siblings"`
-	RootHex      string   `json:"root"`
-}
-
-func (p *MembershipProof) MarshalJSON() ([]byte, error) {
-	type Alias MembershipProof
-	return json.Marshal(&struct {
-		LeafHashHex string   `json:"leaf_hash"`
-		SiblingsHex []string `json:"siblings"`
-		RootHex     string   `json:"root"`
-		*Alias
-	}{
-		LeafHashHex: bigIntToHex(p.LeafHash),
-		SiblingsHex: bigIntsToHex(p.Siblings),
-		RootHex:     bigIntToHex(p.Root),
-		Alias:       (*Alias)(p),
-	})
-}
-
-func (p *MembershipProof) UnmarshalJSON(data []byte) error {
-	type Alias MembershipProof
-	aux := &struct {
-		LeafHashHex string   `json:"leaf_hash"`
-		SiblingsHex []string `json:"siblings"`
-		RootHex     string   `json:"root"`
-		*Alias
-	}{
-		Alias: (*Alias)(p),
-	}
-	if err := json.Unmarshal(data, aux); err != nil {
-		return err
-	}
-	p.LeafHash = hexToBigInt(aux.LeafHashHex)
-	p.Root = hexToBigInt(aux.RootHex)
-	p.Siblings = make([]*big.Int, len(aux.SiblingsHex))
-	for i, s := range aux.SiblingsHex {
-		p.Siblings[i] = hexToBigInt(s)
-	}
-	return nil
 }
 
 // --------------------------------------------------------------------------

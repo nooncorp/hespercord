@@ -3,6 +3,7 @@
 package zkprove
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -21,6 +22,9 @@ var (
 	DefaultWasmPath = filepath.Join("circuits", "build", "sealed_sender_js", "sealed_sender.wasm")
 	DefaultZKeyPath = filepath.Join("circuits", "build", "sealed_sender_final.zkey")
 )
+
+// ProveTimeout is the maximum time allowed for snarkjs proof generation.
+const ProveTimeout = 60 * time.Second
 
 // IsAvailable checks whether snarkjs is in PATH and can be executed.
 func IsAvailable() bool {
@@ -50,8 +54,19 @@ func GenerateSealedSenderProof(
 		zkeyPath = DefaultZKeyPath
 	}
 
+	// Resolve to absolute paths to avoid cwd-relative brittleness.
+	var err error
+	wasmPath, err = filepath.Abs(wasmPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve wasm path: %w", err)
+	}
+	zkeyPath, err = filepath.Abs(zkeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve zkey path: %w", err)
+	}
+
 	// Generate depth-20 extended proof.
-	mProof, err := merkle.ProveV2Extended(tree, guildID, commitment, epoch)
+	mProof, err := merkle.ProveExtended(tree, guildID, commitment, epoch)
 	if err != nil {
 		return nil, fmt.Errorf("generate merkle proof: %w", err)
 	}
@@ -110,14 +125,20 @@ func GenerateSealedSenderProof(
 		return nil, fmt.Errorf("write input: %w", err)
 	}
 
-	// Shell out to snarkjs.
-	cmd := exec.Command("snarkjs", "groth16", "fullprove",
+	// Shell out to snarkjs with a timeout to prevent hangs.
+	ctx, cancel := context.WithTimeout(context.Background(), ProveTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "snarkjs", "groth16", "fullprove",
 		inputPath, wasmPath, zkeyPath,
 		proofPath, publicPath,
 	)
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("snarkjs fullprove: %w", err)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("snarkjs timed out after %s", ProveTimeout)
+		}
+		return nil, fmt.Errorf("snarkjs fullprove: %w\noutput: %s", err, output)
 	}
 
 	// Parse proof and public signals.

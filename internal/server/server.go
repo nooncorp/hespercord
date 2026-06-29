@@ -1,19 +1,17 @@
 package server
 
 import (
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/anthropic/angelcord/internal/crypto"
 	"github.com/anthropic/angelcord/internal/guild"
 	"github.com/anthropic/angelcord/internal/merkle"
 	"github.com/anthropic/angelcord/internal/protocol"
-	"github.com/anthropic/angelcord/internal/zkverify"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
@@ -79,7 +77,6 @@ func NewRouter(gs guild.GuildState, store Storage, ws ...*WSHub) http.Handler {
 // Storage abstracts the persistence layer so the server works
 // with both the in-memory RelayStore (tests/CLI) and SQLite DB.
 type Storage interface {
-	RegisterUser(name, pubKey string) *protocol.User
 	RegisterUserWithCommitment(name, pubKey, identityCommitment string) *protocol.User
 	UserExists(pubKey string) bool
 	ListUsers() []protocol.User
@@ -109,7 +106,6 @@ type Storage interface {
 
 	// Nullifier tracking for sealed sender rate limiting.
 	RecordNullifier(guildID, nullifier, nullifierScope string) (int, error)
-	CheckNullifierRate(guildID, nullifier, nullifierScope string) (int, error)
 
 	// Identity commitment lookup (for V2 proof verification).
 	GetIdentityCommitment(pubKey string) (string, error)
@@ -145,213 +141,6 @@ func decodeBody(r *http.Request, dst any) error {
 }
 
 // ---------------------------------------------------------------------------
-// Dual-mode membership verification
-// ---------------------------------------------------------------------------
-
-// checkMembership verifies guild membership via Poseidon Merkle proof.
-// Supports both V1 proofs (pubkey-based leaves) and V2 proofs
-// (commitment-based leaves, identified by identity_commitment in the proof).
-// For V2 proofs, the claimed commitment is verified against the registered
-// commitment for the authenticated pubkey.
-func (h *handlers) checkMembership(guildID, pubKey string, r *http.Request) bool {
-	proofB64 := r.Header.Get("X-Membership-Proof")
-	if proofB64 == "" {
-		return false
-	}
-	proofJSON, err := base64.StdEncoding.DecodeString(proofB64)
-	if err != nil {
-		return false
-	}
-	var proof merkle.MembershipProof
-	if err := json.Unmarshal(proofJSON, &proof); err != nil {
-		return false
-	}
-	if proof.MemberPub != pubKey {
-		return false
-	}
-	if proof.GuildID != guildID {
-		return false
-	}
-
-	// For V2 proofs, verify the claimed commitment matches the registered one.
-	if proof.IdentityCommitmentHex != "" {
-		storedCommitment, err := h.store.GetIdentityCommitment(pubKey)
-		if err != nil || storedCommitment == "" {
-			return false
-		}
-		if storedCommitment != proof.IdentityCommitmentHex {
-			return false
-		}
-	}
-
-	rootBytes, epoch, err := h.gs.GetMemberRoot(guildID)
-	if err != nil || rootBytes == nil {
-		return false
-	}
-	if proof.Epoch != epoch {
-		return false
-	}
-	root := merkle.RootFromBytes(rootBytes)
-	valid, verifyErr := merkle.Verify(&proof, root)
-	return verifyErr == nil && valid
-}
-
-// verifyProofFromJSON verifies a proof embedded as json.RawMessage (used in
-// the update-state request body where the proof is inline, not in a header).
-func (h *handlers) verifyProofFromJSON(guildID string, proofJSON json.RawMessage) (*merkle.MembershipProof, error) {
-	var proof merkle.MembershipProof
-	if err := json.Unmarshal(proofJSON, &proof); err != nil {
-		return nil, fmt.Errorf("invalid proof: %w", err)
-	}
-	if proof.GuildID != guildID {
-		return nil, fmt.Errorf("proof guild_id mismatch")
-	}
-
-	// For V2 proofs, verify the claimed commitment matches the registered one.
-	if proof.IdentityCommitmentHex != "" && proof.MemberPub != "" {
-		storedCommitment, err := h.store.GetIdentityCommitment(proof.MemberPub)
-		if err != nil || storedCommitment == "" {
-			return nil, fmt.Errorf("cannot verify commitment for member")
-		}
-		if storedCommitment != proof.IdentityCommitmentHex {
-			return nil, fmt.Errorf("commitment mismatch")
-		}
-	}
-
-	rootBytes, epoch, err := h.gs.GetMemberRoot(guildID)
-	if err != nil || rootBytes == nil {
-		return nil, fmt.Errorf("no Merkle root for guild")
-	}
-	if proof.Epoch != epoch {
-		return nil, fmt.Errorf("epoch mismatch: proof=%d, current=%d", proof.Epoch, epoch)
-	}
-	root := merkle.RootFromBytes(rootBytes)
-	ok, err := merkle.Verify(&proof, root)
-	if err != nil {
-		return nil, fmt.Errorf("proof verification error: %w", err)
-	}
-	if !ok {
-		return nil, fmt.Errorf("invalid proof")
-	}
-	return &proof, nil
-}
-
-// ---------------------------------------------------------------------------
-// Sealed sender verification
-// ---------------------------------------------------------------------------
-
-// maxMessagesPerBucket is the rate limit per nullifier per time bucket.
-// A sealed sender can send at most this many messages before being throttled.
-const maxMessagesPerBucket = crypto.DefaultRateLimit
-
-// checkSealedSender verifies an X-Sealed-Sender proof from the request header.
-// Returns (nullifier, true) if the proof is valid and within rate limits.
-// Returns ("", false) if the header is absent, invalid, or rate-limited.
-//
-// The server accepts proofs built against the current epoch or the immediately
-// previous epoch (to tolerate epoch transitions in flight).
-func (h *handlers) checkSealedSender(guildID string, r *http.Request) (string, bool) {
-	if !zkverify.IsReady() {
-		return "", false
-	}
-
-	proofB64 := r.Header.Get("X-Sealed-Sender")
-	if proofB64 == "" {
-		return "", false
-	}
-
-	proofJSON, err := base64.StdEncoding.DecodeString(proofB64)
-	if err != nil {
-		return "", false
-	}
-
-	var ssp protocol.SealedSenderProof
-	if err := json.Unmarshal(proofJSON, &ssp); err != nil || ssp.Proof == nil {
-		return "", false
-	}
-	if ssp.GuildID != guildID {
-		return "", false
-	}
-	if len(ssp.PublicSignals) < 4 {
-		return "", false
-	}
-
-	// Verify the Merkle root matches the stored root for this guild.
-	rootBytes, currentEpoch, err := h.gs.GetMemberRoot(guildID)
-	if err != nil || rootBytes == nil {
-		return "", false
-	}
-	// Accept current epoch or previous (for proofs built just before rotation).
-	if ssp.Epoch != currentEpoch && ssp.Epoch != currentEpoch-1 {
-		return "", false
-	}
-	storedRoot := merkle.RootFromBytes(rootBytes)
-	expectedRootHex := storedRoot.Text(16)
-	// Public signal index 1 is the root (nullifier, root, guildId, nullifierScope).
-	if ssp.PublicSignals[1] != expectedRootHex && ssp.PublicSignals[1] != fmt.Sprintf("%064x", storedRoot) {
-		// Try without zero-padding too (snarkjs emits decimal strings, not hex).
-		// The circuit produces decimal public signals; verify by comparing big.Int.
-		rootFromSignal := new(big.Int)
-		rootFromSignal.SetString(ssp.PublicSignals[1], 10)
-		if rootFromSignal.Cmp(storedRoot) != 0 {
-			return "", false
-		}
-	}
-
-	// Verify the nullifier scope is within the acceptable time window.
-	// Accept current bucket and previous bucket (clock skew tolerance).
-	now := time.Now().Unix()
-	currentBucket := crypto.TimeBucket(now, crypto.DefaultBucketDuration)
-	prevBucket := currentBucket - 1
-	scopeCurrent, _ := crypto.ComputeNullifierScope(guildID, currentBucket)
-	scopePrev, _ := crypto.ComputeNullifierScope(guildID, prevBucket)
-
-	scopeFromSignal := new(big.Int)
-	scopeFromSignal.SetString(ssp.PublicSignals[3], 10) // index 3 = nullifierScope
-	if scopeFromSignal.Cmp(scopeCurrent) != 0 && scopeFromSignal.Cmp(scopePrev) != 0 {
-		return "", false
-	}
-
-	// Verify the Groth16 proof.
-	if err := zkverify.VerifyProof(ssp.Proof, ssp.PublicSignals); err != nil {
-		return "", false
-	}
-
-	// Check and record rate limiting.
-	nullifier := ssp.Nullifier
-	if nullifier == "" {
-		// Fall back to extracting from public signals if not in convenience field.
-		nullifierInt := new(big.Int)
-		nullifierInt.SetString(ssp.PublicSignals[0], 10)
-		nullifier = nullifierInt.Text(16)
-	}
-	nullifierScope := ssp.NullifierScope
-	if nullifierScope == "" {
-		nullifierScope = scopeFromSignal.Text(16)
-	}
-
-	count, err := h.store.RecordNullifier(guildID, nullifier, nullifierScope)
-	if err != nil || count > maxMessagesPerBucket {
-		return "", false
-	}
-
-	return nullifier, true
-}
-
-// checkGuildAccess tries sealed sender first, then falls back to legacy
-// membership proof. Returns true if the caller is authorized for the guild.
-func (h *handlers) checkGuildAccess(guildID string, r *http.Request) bool {
-	if _, ok := h.checkSealedSender(guildID, r); ok {
-		return true
-	}
-	if isSealedSender(r) {
-		return false // ZK proof was invalid, no fallback to legacy
-	}
-	pubKey := getPubKeyB64(r)
-	return h.checkMembership(guildID, pubKey, r)
-}
-
-// ---------------------------------------------------------------------------
 // Users
 // ---------------------------------------------------------------------------
 
@@ -373,7 +162,6 @@ func (h *handlers) register(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, u)
 }
 
-
 func (h *handlers) listUsers(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.store.ListUsers())
 }
@@ -392,7 +180,10 @@ func (h *handlers) createGuild(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	ownerPub := getPubKeyB64(r)
+	ownerPub, ok := requirePubkeyIdentity(w, r)
+	if !ok {
+		return
+	}
 	guildID, err := h.gs.CreateGuild(req.Name, ownerPub)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -405,8 +196,7 @@ func (h *handlers) createGuild(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) getGuild(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 
-	if !h.checkGuildAccess(guildID, r) {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
+	if !h.requireGuildAccess(w, r, guildID) {
 		return
 	}
 
@@ -433,8 +223,7 @@ func guildInfoToResponse(info *guild.GuildInfo) protocol.GuildResponse {
 func (h *handlers) invite(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 
-	if !h.checkGuildAccess(guildID, r) {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
+	if !h.requireGuildAccess(w, r, guildID) {
 		return
 	}
 
@@ -466,22 +255,9 @@ func (h *handlers) invite(w http.ResponseWriter, r *http.Request) {
 
 func (h *handlers) kick(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
-	kickerPub := getPubKeyB64(r)
-
-	// Permission check: verify caller is the guild owner.
-	info, err := h.gs.GetGuild(guildID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "guild not found")
+	if !h.requireGuildOwner(w, r, guildID) {
 		return
 	}
-	if kickerPub != info.OwnerPubKey {
-		writeErr(w, http.StatusForbidden, "only the guild owner can kick members")
-		return
-	}
-
-	// Actual membership removal happens via updateState with the kicked
-	// member removed from the Merkle tree. This endpoint is just a
-	// permission check.
 	writeJSON(w, http.StatusOK, map[string]string{"status": "kicked"})
 }
 
@@ -493,14 +269,11 @@ func urlSafeToStdB64(s string) string {
 func (h *handlers) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 
-	if isSealedSender(r) {
-		writeErr(w, http.StatusForbidden, "avatar upload requires identity")
+	pubKey, ok := requirePubkeyIdentity(w, r)
+	if !ok {
 		return
 	}
-	memberPub := getPubKeyB64(r)
-
-	if !h.checkGuildAccess(guildID, r) {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
+	if !h.requireGuildAccess(w, r, guildID) {
 		return
 	}
 
@@ -512,7 +285,7 @@ func (h *handlers) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.SetGuildMemberAvatar(guildID, memberPub, req.EncryptedAvatarB64); err != nil {
+	if err := h.store.SetGuildMemberAvatar(guildID, pubKey, req.EncryptedAvatarB64); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -522,8 +295,7 @@ func (h *handlers) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) getAvatars(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 
-	if !h.checkGuildAccess(guildID, r) {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
+	if !h.requireGuildAccess(w, r, guildID) {
 		return
 	}
 
@@ -542,8 +314,7 @@ func (h *handlers) getAvatars(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) sendMessage(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 
-	if !h.checkGuildAccess(guildID, r) {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
+	if !h.requireGuildAccess(w, r, guildID) {
 		return
 	}
 
@@ -567,8 +338,7 @@ func (h *handlers) sendMessage(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) getMessages(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 
-	if !h.checkGuildAccess(guildID, r) {
-		writeErr(w, http.StatusForbidden, "not a member of this guild")
+	if !h.requireGuildAccess(w, r, guildID) {
 		return
 	}
 
@@ -586,17 +356,8 @@ func (h *handlers) getMessages(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 // updateState handles POST /api/guilds/{guildID}/state
-// This is the core privacy-preserving endpoint: the client sends:
-//   - A new Poseidon Merkle root
-//   - A new encrypted state blob
-//   - Sealed keys for members (with hashed recipients)
-//   - A proof of the sender's membership against the current root
-//
-// For the first state upload (guild has no root yet), the guild owner
-// can set the initial root without a proof.
 func (h *handlers) updateState(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
-	senderPub, hasPub := tryGetPubKeyB64(r)
 
 	var req protocol.UpdateStateRequest
 	if err := decodeBody(r, &req); err != nil {
@@ -616,18 +377,7 @@ func (h *handlers) updateState(w http.ResponseWriter, r *http.Request) {
 
 	if currentRootBytes == nil {
 		// First state upload — only the guild owner can initialize.
-		// Requires identity (sealed sender cannot initialize).
-		if !hasPub {
-			writeErr(w, http.StatusForbidden, "sealed sender cannot initialize guild state")
-			return
-		}
-		guildInfo, err := h.gs.GetGuild(guildID)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, "guild not found")
-			return
-		}
-		if senderPub != guildInfo.OwnerPubKey {
-			writeErr(w, http.StatusForbidden, "only the guild owner can initialize state")
+		if !h.requireGuildOwner(w, r, guildID) {
 			return
 		}
 		if req.NewEpoch != 1 {
@@ -635,25 +385,25 @@ func (h *handlers) updateState(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		// Subsequent update — verify proof (sealed sender or legacy).
-
-		// Try sealed sender proof first (from X-Sealed-Sender header).
-		sealedOK := false
-		if _, ok := h.checkSealedSender(guildID, r); ok {
-			sealedOK = true
+		// Subsequent update — verify membership via header proofs.
+		ok, err := h.checkGuildAccess(guildID, r)
+		if errors.Is(err, ErrRateLimited) {
+			writeErr(w, http.StatusTooManyRequests, "rate limited")
+			return
 		}
 
-		if !sealedOK {
-			// Sealed sender auth with no valid proof: reject.
-			if isSealedSender(r) {
-				writeErr(w, http.StatusForbidden, "sealed sender proof verification failed")
+		if !ok {
+			if err != nil {
+				// Sealed sender proof failed — no fallback.
+				writeErr(w, http.StatusForbidden, "proof verification failed")
 				return
 			}
-			// Fall back to legacy membership proof embedded in the request body.
+			// Pubkey auth but no membership header — try inline proof in body.
 			if req.Proof == nil {
 				writeErr(w, http.StatusBadRequest, "proof required for state update")
 				return
 			}
+			senderPub := getPubKeyB64(r) // safe: not sealed sender
 			proof, err := h.verifyProofFromJSON(guildID, req.Proof)
 			if err != nil {
 				writeErr(w, http.StatusForbidden, fmt.Sprintf("proof verification failed: %v", err))
@@ -707,7 +457,6 @@ func (h *handlers) updateState(w http.ResponseWriter, r *http.Request) {
 }
 
 // getState handles GET /api/guilds/{guildID}/state
-// Returns the encrypted state blob and current Merkle root.
 // No membership check — the blob is encrypted and useless without the guild key.
 func (h *handlers) getState(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
@@ -734,21 +483,23 @@ func (h *handlers) getState(w http.ResponseWriter, r *http.Request) {
 }
 
 // getKeysV2 handles GET /api/guilds/{guildID}/keys-v2?hash=<recipient_hash>
-// Returns sealed keys looked up by Poseidon hash. No membership check — the
-// hash itself is only computable by the actual member, and the sealed keys
-// are encrypted and useless without the recipient's private key.
 func (h *handlers) getKeysV2(w http.ResponseWriter, r *http.Request) {
 	guildID := chi.URLParam(r, "guildID")
 
 	recipientHash := r.URL.Query().Get("hash")
 	if recipientHash == "" {
-		if isSealedSender(r) {
-			writeErr(w, http.StatusBadRequest, "hash parameter required for sealed sender")
+		pubKey, ok := requirePubkeyIdentity(w, r)
+		if !ok {
 			return
 		}
-		pubKey := getPubKeyB64(r)
-		// Compute the hash for the requester.
-		leaf, err := merkle.LeafHash(guildID, pubKey)
+		commitmentHex, err := h.store.GetIdentityCommitment(pubKey)
+		if err != nil || commitmentHex == "" {
+			writeErr(w, http.StatusBadRequest, "no identity commitment registered")
+			return
+		}
+		commitment := new(big.Int)
+		commitment.SetString(commitmentHex, 16)
+		leaf, err := merkle.LeafHash(guildID, commitment)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "failed to compute recipient hash")
 			return
@@ -769,7 +520,10 @@ func (h *handlers) getKeysV2(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (h *handlers) putGuildsBlob(w http.ResponseWriter, r *http.Request) {
-	pubKey := getPubKeyB64(r)
+	pubKey, ok := requirePubkeyIdentity(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		EncryptedBlobB64 string `json:"encrypted_blob_b64"`
 	}
@@ -785,7 +539,10 @@ func (h *handlers) putGuildsBlob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) getGuildsBlob(w http.ResponseWriter, r *http.Request) {
-	pubKey := getPubKeyB64(r)
+	pubKey, ok := requirePubkeyIdentity(w, r)
+	if !ok {
+		return
+	}
 	blob, err := h.store.GetUserGuildsBlob(pubKey)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "no guilds blob")
@@ -799,7 +556,10 @@ func (h *handlers) getGuildsBlob(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (h *handlers) sendDM(w http.ResponseWriter, r *http.Request) {
-	senderPub := getPubKeyB64(r)
+	senderPub, ok := requirePubkeyIdentity(w, r)
+	if !ok {
+		return
+	}
 	recipientPub := urlSafeToStdB64(chi.URLParam(r, "pubkey"))
 
 	var req struct {
@@ -827,7 +587,10 @@ func (h *handlers) sendDM(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) getDMs(w http.ResponseWriter, r *http.Request) {
-	requesterPub := getPubKeyB64(r)
+	requesterPub, ok := requirePubkeyIdentity(w, r)
+	if !ok {
+		return
+	}
 	peerPub := urlSafeToStdB64(chi.URLParam(r, "pubkey"))
 
 	var after time.Time
@@ -841,7 +604,10 @@ func (h *handlers) getDMs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) listDMConversations(w http.ResponseWriter, r *http.Request) {
-	pubKey := getPubKeyB64(r)
+	pubKey, ok := requirePubkeyIdentity(w, r)
+	if !ok {
+		return
+	}
 	peers := h.store.ListDMConversations(pubKey)
 	writeJSON(w, http.StatusOK, peers)
 }
@@ -851,6 +617,14 @@ func (h *handlers) listDMConversations(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (h *handlers) uploadPreKeys(w http.ResponseWriter, r *http.Request) {
+	// SECURITY: Enforce that the authenticated user can only upload pre-keys
+	// for their own identity. Without this check, any authenticated user could
+	// overwrite another user's pre-key bundle, enabling DM MITM attacks.
+	authedPub, ok := requirePubkeyIdentity(w, r)
+	if !ok {
+		return
+	}
+
 	var req struct {
 		PubKey          string `json:"pub_key"`
 		RegistrationID  int    `json:"registration_id"`
@@ -868,6 +642,11 @@ func (h *handlers) uploadPreKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeBody(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if req.PubKey != authedPub {
+		writeErr(w, http.StatusForbidden, "can only upload pre-keys for your own public key")
 		return
 	}
 

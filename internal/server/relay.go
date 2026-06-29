@@ -53,10 +53,6 @@ func NewRelayStore() *RelayStore {
 // Users
 // ---------------------------------------------------------------------------
 
-func (s *RelayStore) RegisterUser(name, pubKey string) *protocol.User {
-	return s.RegisterUserWithCommitment(name, pubKey, "")
-}
-
 func (s *RelayStore) RegisterUserWithCommitment(name, pubKey, identityCommitment string) *protocol.User {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -317,13 +313,6 @@ func (s *RelayStore) RecordNullifier(guildID, nullifier, nullifierScope string) 
 	defer s.mu.Unlock()
 	key := nullifier + "|" + nullifierScope + "|" + guildID
 	s.nullifiers[key]++
-	return s.nullifiers[key], nil
-}
-
-func (s *RelayStore) CheckNullifierRate(guildID, nullifier, nullifierScope string) (int, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	key := nullifier + "|" + nullifierScope + "|" + guildID
 	return s.nullifiers[key], nil
 }
 

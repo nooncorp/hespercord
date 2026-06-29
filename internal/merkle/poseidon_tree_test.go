@@ -27,7 +27,8 @@ func TestBytesToFieldElement(t *testing.T) {
 }
 
 func TestBuildTree_SingleMember(t *testing.T) {
-	tree, err := BuildTree("guild-1", []string{"alice-pub"})
+	commitments := []*big.Int{big.NewInt(111)}
+	tree, err := BuildTree("guild-1", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,7 @@ func TestBuildTree_SingleMember(t *testing.T) {
 	}
 
 	// Prove and verify.
-	proof, err := Prove(tree, "guild-1", "alice-pub", 1)
+	proof, err := Prove(tree, "guild-1", commitments[0], 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +54,8 @@ func TestBuildTree_SingleMember(t *testing.T) {
 }
 
 func TestBuildTree_TwoMembers(t *testing.T) {
-	tree, err := BuildTree("guild-1", []string{"alice-pub", "bob-pub"})
+	commitments := []*big.Int{big.NewInt(111), big.NewInt(222)}
+	tree, err := BuildTree("guild-1", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,24 +64,25 @@ func TestBuildTree_TwoMembers(t *testing.T) {
 	}
 
 	// Both members should produce valid proofs.
-	for _, member := range []string{"alice-pub", "bob-pub"} {
-		proof, err := Prove(tree, "guild-1", member, 1)
+	for _, c := range commitments {
+		proof, err := Prove(tree, "guild-1", c, 1)
 		if err != nil {
-			t.Fatalf("prove %s: %v", member, err)
+			t.Fatalf("prove commitment %s: %v", c, err)
 		}
 		ok, err := Verify(proof, tree.Root)
 		if err != nil {
-			t.Fatalf("verify %s: %v", member, err)
+			t.Fatalf("verify commitment %s: %v", c, err)
 		}
 		if !ok {
-			t.Fatalf("proof for %s should verify", member)
+			t.Fatalf("proof for commitment %s should verify", c)
 		}
 	}
 }
 
 func TestBuildTree_ThreeMembers(t *testing.T) {
 	// Odd number of members triggers leaf duplication.
-	tree, err := BuildTree("guild-1", []string{"alice", "bob", "carol"})
+	commitments := []*big.Int{big.NewInt(111), big.NewInt(222), big.NewInt(333)}
+	tree, err := BuildTree("guild-1", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,52 +90,53 @@ func TestBuildTree_ThreeMembers(t *testing.T) {
 		t.Fatalf("expected 3 leaves, got %d", len(tree.Leaves))
 	}
 
-	for _, member := range []string{"alice", "bob", "carol"} {
-		proof, err := Prove(tree, "guild-1", member, 1)
+	for _, c := range commitments {
+		proof, err := Prove(tree, "guild-1", c, 1)
 		if err != nil {
-			t.Fatalf("prove %s: %v", member, err)
+			t.Fatalf("prove commitment %s: %v", c, err)
 		}
 		ok, err := Verify(proof, tree.Root)
 		if err != nil {
-			t.Fatalf("verify %s: %v", member, err)
+			t.Fatalf("verify commitment %s: %v", c, err)
 		}
 		if !ok {
-			t.Fatalf("proof for %s should verify", member)
+			t.Fatalf("proof for commitment %s should verify", c)
 		}
 	}
 }
 
 func TestBuildTree_ManyMembers(t *testing.T) {
-	members := make([]string, 20)
-	for i := range members {
-		members[i] = string(rune('A'+i)) + "-pub"
+	commitments := make([]*big.Int, 20)
+	for i := range commitments {
+		commitments[i] = big.NewInt(int64(100 + i))
 	}
-	tree, err := BuildTree("big-guild", members)
+	tree, err := BuildTree("big-guild", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	for _, m := range members {
-		proof, err := Prove(tree, "big-guild", m, 1)
+	for _, c := range commitments {
+		proof, err := Prove(tree, "big-guild", c, 1)
 		if err != nil {
-			t.Fatalf("prove %s: %v", m, err)
+			t.Fatalf("prove commitment %s: %v", c, err)
 		}
 		ok, err := Verify(proof, tree.Root)
 		if err != nil {
-			t.Fatalf("verify %s: %v", m, err)
+			t.Fatalf("verify commitment %s: %v", c, err)
 		}
 		if !ok {
-			t.Fatalf("proof for %s should verify", m)
+			t.Fatalf("proof for commitment %s should verify", c)
 		}
 	}
 }
 
 func TestVerify_RejectsWrongRoot(t *testing.T) {
-	tree, err := BuildTree("guild-1", []string{"alice", "bob"})
+	commitments := []*big.Int{big.NewInt(111), big.NewInt(222)}
+	tree, err := BuildTree("guild-1", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof, err := Prove(tree, "guild-1", "alice", 1)
+	proof, err := Prove(tree, "guild-1", commitments[0], 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,29 +152,31 @@ func TestVerify_RejectsWrongRoot(t *testing.T) {
 }
 
 func TestVerify_RejectsNonMember(t *testing.T) {
-	tree, err := BuildTree("guild-1", []string{"alice", "bob"})
+	commitments := []*big.Int{big.NewInt(111), big.NewInt(222)}
+	tree, err := BuildTree("guild-1", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = Prove(tree, "guild-1", "eve", 1)
+	_, err = Prove(tree, "guild-1", big.NewInt(999), 1)
 	if err == nil {
 		t.Fatal("expected error for non-member")
 	}
 }
 
 func TestVerify_RejectsCrossGuild(t *testing.T) {
-	tree1, err := BuildTree("guild-1", []string{"alice", "bob"})
+	commitments := []*big.Int{big.NewInt(111), big.NewInt(222)}
+	tree1, err := BuildTree("guild-1", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree2, err := BuildTree("guild-2", []string{"alice", "bob"})
+	tree2, err := BuildTree("guild-2", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Proof from guild-1 should not verify against guild-2's root.
-	proof, err := Prove(tree1, "guild-1", "alice", 1)
+	proof, err := Prove(tree1, "guild-1", commitments[0], 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,16 +192,19 @@ func TestVerify_RejectsCrossGuild(t *testing.T) {
 func TestBuildTree_Deterministic(t *testing.T) {
 	// Same inputs in different order should produce the same root
 	// because leaves are sorted.
-	tree1, err := BuildTree("guild-1", []string{"alice", "bob", "carol"})
+	commitments1 := []*big.Int{big.NewInt(100), big.NewInt(200), big.NewInt(300)}
+	commitments2 := []*big.Int{big.NewInt(300), big.NewInt(100), big.NewInt(200)}
+
+	tree1, err := BuildTree("guild-1", commitments1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree2, err := BuildTree("guild-1", []string{"carol", "alice", "bob"})
+	tree2, err := BuildTree("guild-1", commitments2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if tree1.Root.Cmp(tree2.Root) != 0 {
-		t.Fatalf("trees with same members in different order should have same root\n  tree1: %s\n  tree2: %s",
+		t.Fatalf("trees with same commitments in different order should have same root\n  tree1: %s\n  tree2: %s",
 			tree1.Root, tree2.Root)
 	}
 }
@@ -211,11 +220,12 @@ func TestBuildTree_Empty(t *testing.T) {
 }
 
 func TestMembershipProof_JSON(t *testing.T) {
-	tree, err := BuildTree("guild-1", []string{"alice", "bob"})
+	commitments := []*big.Int{big.NewInt(111), big.NewInt(222)}
+	tree, err := BuildTree("guild-1", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof, err := Prove(tree, "guild-1", "alice", 1)
+	proof, err := Prove(tree, "guild-1", commitments[0], 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,22 +270,137 @@ func TestCrossLanguageVectors(t *testing.T) {
 	gfe := BytesToFieldElement([]byte("guild-1"))
 	t.Logf("BytesToFE(\"guild-1\") = %s", gfe.Text(16))
 
-	// Vector 3: Leaf hash of ("guild-1", "alice-pub").
-	leaf, err := LeafHash("guild-1", "alice-pub")
+	// Vector 3: Leaf hash using commitment-based input.
+	commitment := big.NewInt(42)
+	leaf, err := LeafHash("guild-1", commitment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("LeafHash(\"guild-1\", \"alice-pub\") = %s", leaf.Text(16))
+	t.Logf("LeafHash(\"guild-1\", 42) = %s", leaf.Text(16))
 
-	// Vector 4: Full tree root with 3 members.
-	tree, err := BuildTree("test-guild", []string{"alice", "bob", "carol"})
+	// Vector 4: Full tree root with 3 commitments.
+	commitments := []*big.Int{big.NewInt(100), big.NewInt(200), big.NewInt(300)}
+	tree, err := BuildTree("test-guild", commitments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("Root(test-guild, [alice,bob,carol]) = %s", tree.Root.Text(16))
+	t.Logf("Root(test-guild, [100,200,300]) = %s", tree.Root.Text(16))
 
 	// Print all leaf hashes (sorted) for cross-language verification.
 	for i, l := range tree.Leaves {
 		t.Logf("  leaf[%d] = %s", i, l.Text(16))
+	}
+}
+
+// TestExtendRoot_RoundTrip verifies that ExtendRoot correctly extends a
+// natural-depth root to CircuitDepth (20) and that ProveExtended produces
+// valid depth-20 proofs that verify against the extended root.
+func TestExtendRoot_RoundTrip(t *testing.T) {
+	commitments := []*big.Int{
+		big.NewInt(111),
+		big.NewInt(222),
+		big.NewInt(333),
+	}
+	guildID := "extend-test-guild"
+
+	tree, err := BuildTree(guildID, commitments)
+	if err != nil {
+		t.Fatalf("build tree: %v", err)
+	}
+	naturalDepth := tree.NaturalDepth()
+	t.Logf("natural depth = %d, tree root = %s", naturalDepth, tree.Root.Text(16)[:16]+"...")
+
+	if naturalDepth >= CircuitDepth {
+		t.Fatalf("test requires a small tree (depth < %d), got depth %d", CircuitDepth, naturalDepth)
+	}
+
+	// ExtendRoot should produce a different root from the natural root.
+	extendedRoot := ExtendRoot(tree.Root, naturalDepth)
+	if extendedRoot.Cmp(tree.Root) == 0 {
+		t.Fatal("extended root should differ from natural root when depth < CircuitDepth")
+	}
+	t.Logf("extended root = %s", extendedRoot.Text(16)[:16]+"...")
+
+	// ExtendRoot should be deterministic.
+	extendedRoot2 := ExtendRoot(tree.Root, naturalDepth)
+	if extendedRoot.Cmp(extendedRoot2) != 0 {
+		t.Fatal("ExtendRoot is not deterministic")
+	}
+
+	// ExtendRoot of an already-extended root (depth == CircuitDepth) should be identity.
+	sameRoot := ExtendRoot(extendedRoot, CircuitDepth)
+	if sameRoot.Cmp(extendedRoot) != 0 {
+		t.Fatal("ExtendRoot at CircuitDepth should be identity")
+	}
+
+	// ProveExtended should produce depth-20 proofs for every member.
+	for i, c := range commitments {
+		proof, err := ProveExtended(tree, guildID, c, 1)
+		if err != nil {
+			t.Fatalf("ProveExtended for commitment %d: %v", i, err)
+		}
+
+		// Proof should have exactly CircuitDepth siblings and path bits.
+		if len(proof.Siblings) != CircuitDepth {
+			t.Fatalf("expected %d siblings, got %d", CircuitDepth, len(proof.Siblings))
+		}
+		if len(proof.PathBits) != CircuitDepth {
+			t.Fatalf("expected %d path bits, got %d", CircuitDepth, len(proof.PathBits))
+		}
+
+		// The proof root should be the extended root.
+		if proof.Root.Cmp(extendedRoot) != 0 {
+			t.Fatalf("proof root != extended root for commitment %d", i)
+		}
+
+		// Padded path bits beyond natural depth should all be false (left child).
+		for level := naturalDepth; level < CircuitDepth; level++ {
+			if proof.PathBits[level] {
+				t.Fatalf("padded path bit at level %d should be false", level)
+			}
+		}
+
+		// Padded siblings beyond natural depth should be zero hashes.
+		for level := naturalDepth; level < CircuitDepth; level++ {
+			if proof.Siblings[level].Cmp(zeroHashes[level]) != 0 {
+				t.Fatalf("padded sibling at level %d should be zeroHashes[%d]", level, level)
+			}
+		}
+
+		// Manually verify the proof against the extended root by walking the path.
+		current := new(big.Int).Set(proof.LeafHash)
+		for j, sibling := range proof.Siblings {
+			var left, right *big.Int
+			if proof.PathBits[j] {
+				left = sibling
+				right = current
+			} else {
+				left = current
+				right = sibling
+			}
+			h, err := poseidon.Hash([]*big.Int{left, right})
+			if err != nil {
+				t.Fatalf("hash at level %d: %v", j, err)
+			}
+			current = h
+		}
+		if current.Cmp(extendedRoot) != 0 {
+			t.Fatalf("manual verification failed for commitment %d: got %s, want %s",
+				i, current.Text(16)[:16], extendedRoot.Text(16)[:16])
+		}
+	}
+}
+
+func TestVerify_RejectsNoCommitment(t *testing.T) {
+	// A proof with no identity commitment should be rejected.
+	proof := &MembershipProof{
+		GuildID:  "guild-1",
+		LeafHash: big.NewInt(42),
+		Root:     big.NewInt(42),
+		Epoch:    1,
+	}
+	_, err := Verify(proof, big.NewInt(42))
+	if err == nil {
+		t.Fatal("expected error for proof without identity commitment")
 	}
 }

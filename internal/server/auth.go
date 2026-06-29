@@ -128,10 +128,13 @@ func isSealedSender(r *http.Request) bool {
 	return v
 }
 
-// tryGetPubKeyB64 returns the authenticated user's base64-encoded public key
-// and true, or ("", false) if the request is a sealed sender request.
-func tryGetPubKeyB64(r *http.Request) (string, bool) {
+// requirePubkeyIdentity extracts the authenticated user's public key,
+// returning 403 if the request is a sealed sender (no identity available).
+// Use this for endpoints that inherently need a pubkey (DMs, guilds blob,
+// pre-keys, kick, avatar upload, etc.).
+func requirePubkeyIdentity(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if isSealedSender(r) {
+		writeJSON(w, http.StatusForbidden, protocol.ErrorResponse{Error: "this endpoint requires identity auth"})
 		return "", false
 	}
 	return getPubKeyB64(r), true

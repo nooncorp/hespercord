@@ -36,7 +36,7 @@ type Session struct {
 	// guildKeysByEpoch[guildID][epoch] = guild key for that epoch
 	guildKeysByEpoch map[string]map[int][]byte
 
-	// merkleTrees[guildID] = precomputed Poseidon Merkle tree (V1, for legacy proofs)
+	// merkleTrees[guildID] = precomputed Poseidon Merkle tree (commitment-based).
 	merkleTrees map[string]*merkle.PoseidonMerkleTree
 
 	// guildMembers[guildID] = current member list (for tree rebuilding)
@@ -45,11 +45,8 @@ type Session struct {
 	// guildEpochs[guildID] = current epoch
 	guildEpochs map[string]int
 
-	// commitmentsByPub[pubKeyB64] = hex identity commitment for ZK V2 trees
+	// commitmentsByPub[pubKeyB64] = hex identity commitment for Merkle trees
 	commitmentsByPub map[string]string
-
-	// merkleTreesV2[guildID] = V2 commitment-based Poseidon Merkle tree (for sealed sender)
-	merkleTreesV2 map[string]*merkle.PoseidonMerkleTree
 
 	// sealedProofCache caches sealed sender proofs by guildID with time-bucket expiry.
 	sealedProofCache map[string]*sealedProofEntry
@@ -72,7 +69,7 @@ func NewSession(name, serverURL string) (*Session, error) {
 		return nil, fmt.Errorf("generate identity: %w", err)
 	}
 
-	// Register with ZK identity commitment so invitors can build V2 Merkle trees.
+	// Register with ZK identity commitment.
 	tempClient := NewHTTPClient(serverURL, nil)
 	user, err := tempClient.RegisterWithCommitment(name, id.PubKeyBase64(), id.ZKCommitmentHex())
 	if err != nil {
@@ -97,7 +94,6 @@ func NewSession(name, serverURL string) (*Session, error) {
 		guildMembers:     make(map[string][]string),
 		guildEpochs:      make(map[string]int),
 		commitmentsByPub: commitmentsByPub,
-		merkleTreesV2:   make(map[string]*merkle.PoseidonMerkleTree),
 		sealedProofCache: make(map[string]*sealedProofEntry),
 		seqCounters:      make(map[string]uint64),
 		peerSeq:          make(map[string]map[string]uint64),
@@ -108,6 +104,12 @@ func NewSession(name, serverURL string) (*Session, error) {
 // PubKeyB64 returns this session's base64-encoded Ed25519 public key.
 func (s *Session) PubKeyB64() string {
 	return s.Identity.PubKeyBase64()
+}
+
+// GuildKey returns the current guild key for the given guild, or nil if not available.
+// Exported for testing purposes.
+func (s *Session) GuildKey(guildID string) []byte {
+	return s.guildKeys[guildID]
 }
 
 // ---------------------------------------------------------------------------
@@ -146,15 +148,13 @@ func (s *Session) CreateGuild(name string) (*protocol.GuildResponse, error) {
 }
 
 // InviteMember invites a member and seals the guild key for them.
-// Also updates the encrypted state blob and Merkle root to include
-// the new member.
 func (s *Session) InviteMember(guildID, inviteePubB64 string) error {
 	guildKey, ok := s.guildKeys[guildID]
 	if !ok {
 		return fmt.Errorf("no guild key for guild %s", guildID)
 	}
 
-	// Fetch commitment for invitee so we can seal keys with the V2 hash.
+	// Fetch commitment for invitee so we can build the tree.
 	s.fetchAndCacheCommitments()
 
 	// Update encrypted state with new member.
@@ -180,13 +180,7 @@ func (s *Session) InviteMember(guildID, inviteePubB64 string) error {
 	return nil
 }
 
-// KickMember removes a member with full key rotation:
-// 1. Remove target from local member list
-// 2. Generate new guild key
-// 3. Build new Merkle tree (without kicked member)
-// 4. Seal new key for remaining members
-// 5. Upload new state with proof against current tree
-// 6. Also call legacy kick endpoint (removed in Step 7)
+// KickMember removes a member with full key rotation.
 func (s *Session) KickMember(guildID, targetPubB64 string) error {
 	// Remove target from local member list.
 	oldMembers := s.guildMembers[guildID]
@@ -232,15 +226,15 @@ func (s *Session) KickMember(guildID, targetPubB64 string) error {
 	return nil
 }
 
-// SyncGuildKey downloads and decrypts guild keys via v2 (Poseidon hash).
+// SyncGuildKey downloads and decrypts guild keys via commitment-based
+// Poseidon hash lookup.
 func (s *Session) SyncGuildKey(guildID string) error {
 	if _, ok := s.guildKeys[guildID]; ok {
-		// Already have the current key; try to sync v2 epoch keys.
-		s.syncV2Keys(guildID)
+		s.syncKeys(guildID)
 		return nil
 	}
 
-	s.syncV2Keys(guildID)
+	s.syncKeys(guildID)
 
 	if _, ok := s.guildKeys[guildID]; !ok {
 		return fmt.Errorf("no sealed keys available for guild %s", guildID)
@@ -287,19 +281,13 @@ func (s *Session) fetchKeysForHash(guildID, hashHex string) {
 	}
 }
 
-// syncV2Keys fetches sealed keys (trying both V1 and V2 recipient hashes),
+// syncKeys fetches sealed keys using the commitment-based recipient hash,
 // unseals them, populates guildKeysByEpoch, and rebuilds the Merkle tree from
-// the state blob. If the blob contains a commitments map (tree_version: 2),
-// the local commitment cache is updated for future V2 key sealing.
-func (s *Session) syncV2Keys(guildID string) {
-	// Try V1 recipient hash (legacy key sealing: Poseidon(guildID, memberPub)).
-	if h, err := merkle.LeafHash(guildID, s.PubKeyB64()); err == nil {
-		s.fetchKeysForHash(guildID, fmt.Sprintf("%x", h))
-	}
-
-	// Try V2 recipient hash (commitment-based: Poseidon(guildID, commitment)).
+// the state blob.
+func (s *Session) syncKeys(guildID string) {
+	// Fetch sealed keys via commitment-based recipient hash.
 	if s.Identity.ZKCommitment != nil {
-		if h, err := merkle.LeafHashV2(guildID, s.Identity.ZKCommitment); err == nil {
+		if h, err := merkle.LeafHash(guildID, s.Identity.ZKCommitment); err == nil {
 			s.fetchKeysForHash(guildID, fmt.Sprintf("%x", h))
 		}
 	}
@@ -339,7 +327,6 @@ func (s *Session) syncV2Keys(guildID string) {
 		Members     []string          `json:"members"`
 		Epoch       int               `json:"epoch"`
 		Commitments map[string]string `json:"commitments,omitempty"`
-		TreeVersion int               `json:"tree_version,omitempty"`
 	}
 	if err := json.Unmarshal(blobJSON, &blob); err != nil {
 		return
@@ -347,28 +334,17 @@ func (s *Session) syncV2Keys(guildID string) {
 
 	s.guildMembers[guildID] = blob.Members
 
-	// Populate commitment cache from blob (used for V2 key sealing on next upload).
+	// Populate commitment cache from blob.
 	for pub, comm := range blob.Commitments {
 		if comm != "" {
 			s.commitmentsByPub[pub] = comm
 		}
 	}
 
-	// Always build V1 tree for legacy proof generation.
-	tree, err := merkle.BuildTree(guildID, blob.Members)
-	if err != nil {
-		return
-	}
-	s.merkleTrees[guildID] = tree
 	s.guildEpochs[guildID] = stateResp.Epoch
 
-	// Build V2 tree from commitments if available (for sealed sender proofs).
-	if commitments, ok := s.buildCommitmentsForMembers(blob.Members); ok {
-		treeV2, err := merkle.BuildTreeV2(guildID, commitments)
-		if err == nil {
-			s.merkleTreesV2[guildID] = treeV2
-		}
-	}
+	// Build commitment-based tree. Fail silently if commitments unavailable.
+	s.buildAndStoreTree(guildID, blob.Members)
 
 	s.refreshProofHeader(guildID)
 	s.refreshSealedSenderProof(guildID)
@@ -378,9 +354,21 @@ func (s *Session) syncV2Keys(guildID string) {
 // Poseidon Merkle State Management
 // ---------------------------------------------------------------------------
 
+// buildAndStoreTree builds and stores the commitment-based Merkle tree for a guild.
+// Requires all members to have identity commitments.
+func (s *Session) buildAndStoreTree(guildID string, members []string) {
+	commitments, ok := s.buildCommitmentsForMembers(members)
+	if !ok {
+		return
+	}
+	tree, err := merkle.BuildTree(guildID, commitments)
+	if err == nil {
+		s.merkleTrees[guildID] = tree
+	}
+}
+
 // buildCommitmentsForMembers resolves identity commitments for all members.
-// Returns the commitment slice and true only if every member has a commitment
-// in s.commitmentsByPub. Returns (nil, false) if any commitment is missing.
+// Returns the commitment slice and true only if every member has a commitment.
 func (s *Session) buildCommitmentsForMembers(members []string) ([]*big.Int, bool) {
 	result := make([]*big.Int, len(members))
 	for i, m := range members {
@@ -414,50 +402,33 @@ func (s *Session) fetchAndCacheCommitments() {
 // uploadState encrypts the guild state blob, builds the Poseidon Merkle tree,
 // seals keys for all members (hashed), and posts the update-state request.
 //
-// When identity commitments are available for all members, a V2 tree is built
-// (using identity commitments as leaves) and the stored root is the depth-20
-// extended root compatible with the ZK circuit. Keys are sealed using V2
-// recipient hashes. A V1 tree is still built for legacy proof generation.
+// The tree is always commitment-based. The stored root is the depth-20
+// extended root compatible with the ZK circuit. Keys are sealed using
+// commitment-based recipient hashes.
 func (s *Session) uploadState(guildID string, members []string, guildKey []byte, epoch int, proofJSON json.RawMessage) error {
-	// Always build V1 Merkle tree for legacy proof generation.
-	tree, err := merkle.BuildTree(guildID, members)
+	commitments, allHaveCommitments := s.buildCommitmentsForMembers(members)
+	if !allHaveCommitments {
+		return fmt.Errorf("not all members have identity commitments")
+	}
+
+	tree, err := merkle.BuildTree(guildID, commitments)
 	if err != nil {
 		return fmt.Errorf("build Merkle tree: %w", err)
 	}
+	extendedRoot := merkle.ExtendRoot(tree.Root, tree.NaturalDepth())
+	newRootHex := fmt.Sprintf("%x", extendedRoot)
 	s.merkleTrees[guildID] = tree
 
-	// Determine whether V2 key sealing is possible (all members have commitments).
-	commitments, allHaveCommitments := s.buildCommitmentsForMembers(members)
-
-	// Determine which root to store on the server.
-	var newRootHex string
-	if allHaveCommitments {
-		// Build V2 tree and compute the extended root for the ZK circuit.
-		treeV2, err := merkle.BuildTreeV2(guildID, commitments)
-		if err != nil {
-			return fmt.Errorf("build V2 Merkle tree: %w", err)
-		}
-		s.merkleTreesV2[guildID] = treeV2
-		extendedRoot := merkle.ExtendRoot(treeV2.Root, treeV2.NaturalDepth())
-		newRootHex = fmt.Sprintf("%x", extendedRoot)
-	} else {
-		// Fall back to V1 root.
-		newRootHex = fmt.Sprintf("%x", tree.Root)
+	// Encrypt the state blob (include commitments for web clients).
+	commitmentMap := make(map[string]string, len(members))
+	for i, m := range members {
+		commitmentMap[m] = commitments[i].Text(16)
 	}
-
-	// Encrypt the state blob (include commitments if available for web clients).
 	stateBlob := map[string]any{
 		"members":         members,
 		"epoch":           epoch,
 		"guild_key_epoch": epoch,
-	}
-	if allHaveCommitments {
-		commitmentMap := make(map[string]string, len(members))
-		for i, m := range members {
-			commitmentMap[m] = commitments[i].Text(16)
-		}
-		stateBlob["commitments"] = commitmentMap
-		stateBlob["tree_version"] = 2
+		"commitments":     commitmentMap,
 	}
 
 	blobJSON, err := json.Marshal(stateBlob)
@@ -469,8 +440,7 @@ func (s *Session) uploadState(guildID string, members []string, guildKey []byte,
 		return fmt.Errorf("encrypt state blob: %w", err)
 	}
 
-	// Seal guild key for each member.
-	// Use V2 recipient hash when all commitments are known; fall back to V1 hash.
+	// Seal guild key for each member using commitment-based recipient hash.
 	var sealedKeys []protocol.SealedKeyV2
 	for i, memberPub := range members {
 		memberEdPub, err := crypto.PubKeyFromBase64(memberPub)
@@ -486,12 +456,7 @@ func (s *Session) uploadState(guildID string, members []string, guildKey []byte,
 			continue
 		}
 
-		var recipientHash *big.Int
-		if allHaveCommitments {
-			recipientHash, err = merkle.LeafHashV2(guildID, commitments[i])
-		} else {
-			recipientHash, err = merkle.LeafHash(guildID, memberPub)
-		}
+		recipientHash, err := merkle.LeafHash(guildID, commitments[i])
 		if err != nil {
 			continue
 		}
@@ -515,8 +480,7 @@ func (s *Session) uploadState(guildID string, members []string, guildKey []byte,
 	return s.HTTP.UpdateState(guildID, req)
 }
 
-// storeKeyForEpoch records a guild key indexed by epoch for future decryption
-// of messages encrypted with that epoch's key.
+// storeKeyForEpoch records a guild key indexed by epoch for future decryption.
 func (s *Session) storeKeyForEpoch(guildID string, epoch int, key []byte) {
 	if s.guildKeysByEpoch[guildID] == nil {
 		s.guildKeysByEpoch[guildID] = make(map[int][]byte)
@@ -554,7 +518,6 @@ func (s *Session) updateGuildsBlob() error {
 }
 
 // LoadGuildsFromBlob downloads and decrypts the user's guild list blob.
-// Returns a list of guild IDs the user belongs to.
 func (s *Session) LoadGuildsFromBlob() ([]string, error) {
 	blobB64, err := s.HTTP.GetGuildsBlob()
 	if err != nil {
@@ -585,39 +548,25 @@ func (s *Session) LoadGuildsFromBlob() ([]string, error) {
 }
 
 // GenerateProof generates a Merkle inclusion proof for this session's user
-// in the given guild. Returns nil if no tree is available.
-//
-// When a V2 tree is available (commitment-based), generates a V2 extended
-// proof (depth 20) and maps it into a MembershipProof with the identity
-// commitment. Otherwise falls back to a V1 proof.
+// in the given guild. Always generates an extended (depth 20) commitment-based
+// proof mapped into the MembershipProof format with identity commitment.
 func (s *Session) GenerateProof(guildID string) (*merkle.MembershipProof, error) {
-	epoch := s.guildEpochs[guildID]
-
-	// Prefer V2 extended proof when available.
-	if treeV2 := s.merkleTreesV2[guildID]; treeV2 != nil && s.Identity.ZKCommitment != nil {
-		v2proof, err := merkle.ProveV2Extended(treeV2, guildID, s.Identity.ZKCommitment, epoch)
-		if err != nil {
-			return nil, fmt.Errorf("V2 proof: %w", err)
-		}
-		// Map V2 proof to MembershipProof format for legacy auth compatibility.
-		return &merkle.MembershipProof{
-			GuildID:               guildID,
-			MemberPub:             s.PubKeyB64(),
-			LeafHash:              v2proof.LeafHash,
-			Siblings:              v2proof.Siblings,
-			PathBits:              v2proof.PathBits,
-			Root:                  v2proof.Root,
-			Epoch:                 v2proof.Epoch,
-			IdentityCommitmentHex: s.Identity.ZKCommitment.Text(16),
-		}, nil
-	}
-
-	// Fall back to V1 proof.
 	tree := s.merkleTrees[guildID]
 	if tree == nil {
 		return nil, fmt.Errorf("no Merkle tree for guild %s", guildID)
 	}
-	return merkle.Prove(tree, guildID, s.PubKeyB64(), epoch)
+	if s.Identity.ZKCommitment == nil {
+		return nil, fmt.Errorf("no ZK identity")
+	}
+	epoch := s.guildEpochs[guildID]
+
+	proof, err := merkle.ProveExtended(tree, guildID, s.Identity.ZKCommitment, epoch)
+	if err != nil {
+		return nil, fmt.Errorf("generate proof: %w", err)
+	}
+	// Set MemberPub for auth binding (server checks this matches the authenticated user).
+	proof.MemberPub = s.PubKeyB64()
+	return proof, nil
 }
 
 // refreshProofHeader regenerates the membership proof and sets it on the
@@ -637,9 +586,9 @@ func (s *Session) refreshProofHeader(guildID string) {
 // generateSealedSenderProof generates a ZK proof of guild membership and
 // returns it as a base64-encoded JSON string suitable for X-Sealed-Sender.
 func (s *Session) generateSealedSenderProof(guildID string) (string, error) {
-	treeV2 := s.merkleTreesV2[guildID]
-	if treeV2 == nil {
-		return "", fmt.Errorf("no V2 tree for guild %s", guildID)
+	tree := s.merkleTrees[guildID]
+	if tree == nil {
+		return "", fmt.Errorf("no tree for guild %s", guildID)
 	}
 	if s.Identity.ZKSecret == nil || s.Identity.ZKCommitment == nil {
 		return "", fmt.Errorf("no ZK identity")
@@ -648,7 +597,7 @@ func (s *Session) generateSealedSenderProof(guildID string) (string, error) {
 	epoch := s.guildEpochs[guildID]
 	ssp, err := zkprove.GenerateSealedSenderProof(
 		s.Identity.ZKSecret,
-		treeV2,
+		tree,
 		guildID,
 		s.Identity.ZKCommitment,
 		epoch,
@@ -666,8 +615,8 @@ func (s *Session) generateSealedSenderProof(guildID string) (string, error) {
 }
 
 // refreshSealedSenderProof checks the proof cache and regenerates the sealed
-// sender proof if expired or missing. Sets the proof on the HTTP client.
-// Falls back silently to legacy auth if snarkjs is not available.
+// sender proof if expired or missing. Falls back silently to legacy auth
+// if snarkjs is not available.
 func (s *Session) refreshSealedSenderProof(guildID string) {
 	if !zkprove.IsAvailable() {
 		return
