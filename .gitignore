@@ -10,3 +10,11 @@ hespercord.db-wal
 *.db
 *.db-shm
 *.db-wal
+
+# ZK circuit build artifacts (regenerate with circuits/build.sh)
+circuits/build/*.r1cs
+circuits/build/*.sym
+circuits/build/*_0000.zkey
+circuits/build/verification_key.json
+circuits/node_modules/
+circuits/ptau/
