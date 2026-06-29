@@ -4,15 +4,17 @@ class WebSocketClient {
   private ws: WebSocket | null = null
   private handlers: Map<string, WSHandler[]> = new Map()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  private subscribedGuilds: Set<string> = new Set()
+  private subscribedGuilds: Map<string, string | undefined> = new Map() // guildId -> proof
 
   connect() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     this.ws = new WebSocket(`${proto}//${location.host}/ws`)
 
     this.ws.onopen = () => {
-      for (const guildId of this.subscribedGuilds) {
-        this.send({ type: 'subscribe', guild_id: guildId })
+      for (const [guildId, proof] of this.subscribedGuilds) {
+        const msg: any = { type: 'subscribe', guild_id: guildId }
+        if (proof) msg.proof = proof
+        this.send(msg)
       }
     }
 
@@ -41,9 +43,11 @@ class WebSocketClient {
     this.ws = null
   }
 
-  subscribe(guildId: string) {
-    this.subscribedGuilds.add(guildId)
-    this.send({ type: 'subscribe', guild_id: guildId })
+  subscribe(guildId: string, proof?: string) {
+    this.subscribedGuilds.set(guildId, proof)
+    const msg: any = { type: 'subscribe', guild_id: guildId }
+    if (proof) msg.proof = proof
+    this.send(msg)
   }
 
   unsubscribe(guildId: string) {

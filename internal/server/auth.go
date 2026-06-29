@@ -15,6 +15,7 @@ import (
 type ctxKey string
 
 const ctxPubKey ctxKey = "pub_key"
+const ctxSealedSender ctxKey = "sealed_sender"
 
 // AuthMiddleware supports two auth methods:
 //  1. Ed25519 signed requests (CLI) via X-PubKey + X-Signature headers
@@ -55,6 +56,16 @@ func AuthMiddleware(next http.Handler) http.Handler {
 			// We'll set a special context for this
 			_ = discordID
 			writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{Error: "session missing pub_key"})
+			return
+		}
+
+		// Try sealed sender (ZK proof in X-Sealed-Sender header).
+		// The proof is not verified here — it needs guild context.
+		// The middleware just allows the request through; verification
+		// happens in checkGuildAccess/checkSealedSender at the handler level.
+		if r.Header.Get("X-Sealed-Sender") != "" {
+			ctx := context.WithValue(r.Context(), ctxSealedSender, true)
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
@@ -108,4 +119,23 @@ func getPubKey(r *http.Request) ed25519.PublicKey {
 
 func getPubKeyB64(r *http.Request) string {
 	return base64.StdEncoding.EncodeToString(getPubKey(r))
+}
+
+// isSealedSender returns true if this request was authenticated via the
+// X-Sealed-Sender ZK proof path (no pubkey available).
+func isSealedSender(r *http.Request) bool {
+	v, _ := r.Context().Value(ctxSealedSender).(bool)
+	return v
+}
+
+// requirePubkeyIdentity extracts the authenticated user's public key,
+// returning 403 if the request is a sealed sender (no identity available).
+// Use this for endpoints that inherently need a pubkey (DMs, guilds blob,
+// pre-keys, kick, avatar upload, etc.).
+func requirePubkeyIdentity(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if isSealedSender(r) {
+		writeJSON(w, http.StatusForbidden, protocol.ErrorResponse{Error: "this endpoint requires identity auth"})
+		return "", false
+	}
+	return getPubKeyB64(r), true
 }

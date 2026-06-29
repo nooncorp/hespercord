@@ -1,9 +1,27 @@
 const BASE = ''
 
+// Membership proof header that gets attached to guild requests.
+let currentProofHeader: string | null = null
+
+/** Set the base64-encoded membership proof for guild API calls. */
+export function setMembershipProof(proofB64: string | null) {
+  currentProofHeader = proofB64
+}
+
 async function fetchJSON<T>(path: string, opts?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...Object.fromEntries(
+      Object.entries(opts?.headers || {})
+    ),
+  }
+  // Attach membership proof if set and this is a guild endpoint.
+  if (currentProofHeader && path.includes('/api/guilds/')) {
+    headers['X-Membership-Proof'] = currentProofHeader
+  }
   const res = await fetch(BASE + path, {
     ...opts,
-    headers: { 'Content-Type': 'application/json', ...opts?.headers },
+    headers,
     credentials: 'include',
   })
   if (!res.ok) {
@@ -65,7 +83,6 @@ export interface Guild {
   id: string
   name: string
   owner_pub: string
-  members: string[]
 }
 
 export function createGuild(name: string): Promise<Guild> {
@@ -75,61 +92,8 @@ export function createGuild(name: string): Promise<Guild> {
   })
 }
 
-export function listGuilds(): Promise<Guild[]> {
-  return fetchJSON('/api/guilds')
-}
-
 export function getGuild(id: string): Promise<Guild> {
   return fetchJSON(`/api/guilds/${id}`)
-}
-
-// --- Members ---
-
-export function inviteMember(
-  guildId: string,
-  inviteePubKey: string,
-  sealedKeys: { sealed_key_b64: string; sealer_pub: string }[]
-): Promise<{ status: string }> {
-  return fetchJSON(`/api/guilds/${guildId}/invite`, {
-    method: 'POST',
-    body: JSON.stringify({
-      invitee_pub_key: inviteePubKey,
-      sealed_keys: sealedKeys,
-    }),
-  })
-}
-
-export function kickMember(guildId: string, pubKey: string): Promise<{ status: string }> {
-  const urlSafe = pubKey.replace(/\+/g, '-').replace(/\//g, '_')
-  return fetchJSON(`/api/guilds/${guildId}/members/${urlSafe}`, {
-    method: 'DELETE',
-  })
-}
-
-export function listMembers(guildId: string): Promise<string[]> {
-  return fetchJSON(`/api/guilds/${guildId}/members`)
-}
-
-// --- Keys ---
-
-export interface KeyBundle {
-  guild_id: string
-  recipient_pub: string
-  keys: { sealed_key_b64: string; sealer_pub: string }[]
-}
-
-export function uploadKeys(
-  guildId: string,
-  bundles: KeyBundle[]
-): Promise<{ status: string }> {
-  return fetchJSON(`/api/guilds/${guildId}/keys`, {
-    method: 'POST',
-    body: JSON.stringify({ bundles }),
-  })
-}
-
-export function getKeys(guildId: string): Promise<KeyBundle> {
-  return fetchJSON(`/api/guilds/${guildId}/keys`)
 }
 
 export function uploadGuildAvatar(guildId: string, encryptedAvatarB64: string): Promise<{ status: string }> {
@@ -146,6 +110,64 @@ export interface GuildMemberAvatar {
 
 export function getGuildAvatars(guildId: string): Promise<{ avatars: GuildMemberAvatar[] }> {
   return fetchJSON(`/api/guilds/${guildId}/avatars`)
+}
+
+// --- Encrypted State (Phase 2+) ---
+
+export interface UpdateStateRequest {
+  new_root_hex: string
+  new_epoch: number
+  encrypted_blob_b64: string
+  sealed_keys: SealedKeyV2[]
+  proof: any | null
+}
+
+export interface SealedKeyV2 {
+  recipient_hash: string
+  sealed_key_b64: string
+  sealer_pub: string
+  epoch: number
+}
+
+export interface GuildStateResponse {
+  guild_id: string
+  epoch: number
+  root_hex: string
+  encrypted_blob_b64: string
+}
+
+export function updateState(
+  guildId: string,
+  req: UpdateStateRequest
+): Promise<{ status: string; epoch: number }> {
+  return fetchJSON(`/api/guilds/${guildId}/state`, {
+    method: 'POST',
+    body: JSON.stringify(req),
+  })
+}
+
+export function getState(guildId: string): Promise<GuildStateResponse> {
+  return fetchJSON(`/api/guilds/${guildId}/state`)
+}
+
+export function getKeysV2(
+  guildId: string,
+  recipientHash: string
+): Promise<{ keys: SealedKeyV2[] }> {
+  return fetchJSON(`/api/guilds/${guildId}/keys-v2?hash=${recipientHash}`)
+}
+
+// --- User Guilds Blob ---
+
+export function putGuildsBlob(encryptedBlobB64: string): Promise<{ status: string }> {
+  return fetchJSON('/api/me/guilds-blob', {
+    method: 'PUT',
+    body: JSON.stringify({ encrypted_blob_b64: encryptedBlobB64 }),
+  })
+}
+
+export function getGuildsBlob(): Promise<{ encrypted_blob_b64: string }> {
+  return fetchJSON('/api/me/guilds-blob')
 }
 
 // --- Messages ---

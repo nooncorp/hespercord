@@ -7,9 +7,8 @@ import * as api from '../lib/api'
 import Avatar from './Avatar'
 
 export default function MemberList() {
-  const { selectedGuildId, guilds, inviteMember, kickMember, getAvatarUrl } = useGuildStore()
+  const { selectedGuildId, guilds, guildMembers, inviteMember, kickMember, getAvatarUrl } = useGuildStore()
   const { identity } = useAuthStore()
-  const [members, setMembers] = useState<string[]>([])
   const [users, setUsers] = useState<Record<string, string>>({})
   const [showInvite, setShowInvite] = useState(false)
   const [invitePub, setInvitePub] = useState('')
@@ -17,6 +16,7 @@ export default function MemberList() {
   const guild = guilds.find(g => g.id === selectedGuildId)
   const myPub = identity ? toBase64(identity.edPub) : ''
   const isOwner = guild?.owner_pub === myPub
+  const members = selectedGuildId ? (guildMembers[selectedGuildId] || []) : []
 
   useEffect(() => {
     api.listUsers().then(list => {
@@ -26,12 +26,6 @@ export default function MemberList() {
     }).catch(() => {})
   }, [])
 
-  useEffect(() => {
-    if (selectedGuildId && identity) {
-      api.listMembers(selectedGuildId).then(setMembers).catch(() => {})
-    }
-  }, [selectedGuildId, identity, guilds])
-
   if (!selectedGuildId) return null
 
   const handleInvite = async () => {
@@ -40,7 +34,6 @@ export default function MemberList() {
       await inviteMember(selectedGuildId, invitePub.trim())
       setInvitePub('')
       setShowInvite(false)
-      api.listMembers(selectedGuildId).then(setMembers)
     } catch (e: any) {
       alert('Invite failed: ' + e.message)
     }
@@ -50,7 +43,6 @@ export default function MemberList() {
     if (!selectedGuildId) return
     try {
       await kickMember(selectedGuildId, pub)
-      api.listMembers(selectedGuildId).then(setMembers)
     } catch (e: any) {
       alert('Kick failed: ' + e.message)
     }

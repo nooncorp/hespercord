@@ -27,6 +27,7 @@ func main() {
 
 	gs := guild.NewSQLiteGuildState(db.RawDB())
 	wsHub := server.NewWSHub()
+	wsHub.SetGuildState(gs)
 
 	apiRouter := server.NewRouter(gs, db, wsHub)
 
@@ -55,6 +56,23 @@ func main() {
 				break
 			}
 		}
+	}
+
+	// Serve ZK circuit artifacts (WASM + zkey) at /zk/ for web client proof
+	// generation. Falls back gracefully if the directory does not exist yet
+	// (circuits/build.sh has not been run).
+	zkDir := ""
+	for _, candidate := range []string{"circuits/build", "../circuits/build"} {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			if abs, err := filepath.Abs(candidate); err == nil {
+				zkDir = abs
+				fmt.Printf("serving ZK artifacts from %s\n", zkDir)
+			}
+			break
+		}
+	}
+	if zkDir != "" {
+		r.Handle("/zk/*", http.StripPrefix("/zk/", http.FileServer(http.Dir(zkDir))))
 	}
 
 	if spaDir != "" {

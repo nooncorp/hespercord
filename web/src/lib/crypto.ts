@@ -2,6 +2,9 @@ import { xchacha20poly1305 } from '@noble/ciphers/chacha.js'
 import { randomBytes } from '@noble/ciphers/utils.js'
 import { x25519, ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToFieldElement } from './poseidon-merkle'
+// @ts-expect-error circomlibjs has no types
+import { buildPoseidon } from 'circomlibjs'
 
 export const GUILD_KEY_SIZE = 32
 const NONCE_SIZE = 24
@@ -131,6 +134,12 @@ export async function decryptPrivateKey(
   return new Uint8Array(pt)
 }
 
+/** Derive a deterministic symmetric key from ECDH with self. */
+export function selfECDHKey(xPriv: Uint8Array, xPub: Uint8Array): Uint8Array {
+  const shared = x25519.getSharedSecret(xPriv, xPub)
+  return sha256(shared)
+}
+
 export function toBase64(bytes: Uint8Array): string {
   let binary = ''
   for (const b of bytes) binary += String.fromCharCode(b)
@@ -142,4 +151,34 @@ export function fromBase64(str: string): Uint8Array {
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
   return bytes
+}
+
+// Singleton Poseidon instance for ZK identity derivation (shared with poseidon-merkle.ts).
+let poseidonForCrypto: any = null
+
+async function getCryptoPoseidon() {
+  if (!poseidonForCrypto) {
+    poseidonForCrypto = await buildPoseidon()
+  }
+  return poseidonForCrypto
+}
+
+/**
+ * Derive the ZK identity commitment from an Ed25519 private seed.
+ * Must match Go's crypto.DeriveIdentitySecret + crypto.IdentityCommitment:
+ *   identity_secret = Poseidon(BytesToFE("hespercord-zk-identity"), BytesToFE(seed))
+ *   commitment      = Poseidon(identity_secret)
+ */
+export async function deriveIdentityCommitment(edPrivSeed: Uint8Array): Promise<bigint> {
+  const poseidon = await getCryptoPoseidon()
+  const F = poseidon.F
+
+  const domainFE = bytesToFieldElement(new TextEncoder().encode('hespercord-zk-identity'))
+  const seedFE = bytesToFieldElement(edPrivSeed)
+
+  const secretHash = poseidon([domainFE, seedFE])
+  const secret = F.toObject(secretHash) as bigint
+
+  const commitmentHash = poseidon([secret])
+  return F.toObject(commitmentHash) as bigint
 }

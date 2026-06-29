@@ -12,16 +12,21 @@ import (
 
 const schema = `
 CREATE TABLE IF NOT EXISTS users (
-	discord_id        TEXT PRIMARY KEY,
-	username          TEXT NOT NULL,
-	avatar_url        TEXT NOT NULL DEFAULT '',
-	ed25519_pub       TEXT NOT NULL UNIQUE,
-	x25519_pub        TEXT NOT NULL,
-	encrypted_privkey BLOB NOT NULL,
-	key_salt          BLOB NOT NULL,
-	key_iterations    INTEGER NOT NULL,
-	created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+	discord_id          TEXT PRIMARY KEY,
+	username            TEXT NOT NULL,
+	avatar_url          TEXT NOT NULL DEFAULT '',
+	ed25519_pub         TEXT NOT NULL UNIQUE,
+	x25519_pub          TEXT NOT NULL,
+	encrypted_privkey   BLOB NOT NULL,
+	key_salt            BLOB NOT NULL,
+	key_iterations      INTEGER NOT NULL,
+	identity_commitment TEXT NOT NULL DEFAULT '',
+	created_at          DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Migration: add identity_commitment column if upgrading from an older schema.
+-- This is a no-op if the column already exists (SQLite ignores duplicate ADD COLUMN).
+-- We use a separate exec in NewDB rather than here to handle the ALTER gracefully.
 
 CREATE TABLE IF NOT EXISTS guild_member_avatars (
 	guild_id             TEXT NOT NULL,
@@ -36,18 +41,30 @@ CREATE TABLE IF NOT EXISTS guilds (
 	owner_pub TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS guild_members (
-	guild_id TEXT NOT NULL,
-	pub_key  TEXT NOT NULL,
-	PRIMARY KEY (guild_id, pub_key)
+CREATE TABLE IF NOT EXISTS guild_roots (
+	guild_id    TEXT PRIMARY KEY,
+	member_root BLOB NOT NULL,
+	epoch       INTEGER NOT NULL DEFAULT 1
 );
 
-CREATE TABLE IF NOT EXISTS sealed_keys (
-	guild_id      TEXT NOT NULL,
-	recipient_pub TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS guild_state_blobs (
+	guild_id           TEXT PRIMARY KEY,
+	epoch              INTEGER NOT NULL,
+	encrypted_blob_b64 TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sealed_keys_v2 (
+	guild_id       TEXT NOT NULL,
+	recipient_hash TEXT NOT NULL,
 	sealed_key_b64 TEXT NOT NULL,
-	sealer_pub    TEXT NOT NULL,
-	PRIMARY KEY (guild_id, recipient_pub)
+	sealer_pub     TEXT NOT NULL DEFAULT '',
+	epoch          INTEGER NOT NULL,
+	PRIMARY KEY (guild_id, recipient_hash, epoch)
+);
+
+CREATE TABLE IF NOT EXISTS user_guilds_blobs (
+	pub_key_hash       TEXT PRIMARY KEY,
+	encrypted_blob_b64 TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -87,6 +104,16 @@ CREATE TABLE IF NOT EXISTS dm_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_dm_sender_recip ON dm_messages(sender_pub, recipient_pub, created_at);
 CREATE INDEX IF NOT EXISTS idx_dm_recip_sender ON dm_messages(recipient_pub, sender_pub, created_at);
+
+CREATE TABLE IF NOT EXISTS nullifier_usage (
+	nullifier       TEXT NOT NULL,
+	nullifier_scope TEXT NOT NULL,
+	guild_id        TEXT NOT NULL,
+	msg_count       INTEGER NOT NULL DEFAULT 0,
+	first_seen      DATETIME NOT NULL,
+	PRIMARY KEY (nullifier, nullifier_scope, guild_id)
+);
+CREATE INDEX IF NOT EXISTS idx_nullifier_scope ON nullifier_usage(guild_id, nullifier_scope);
 `
 
 // Verify DB satisfies Storage at compile time.
@@ -110,6 +137,10 @@ func NewDB(dsn string) (*DB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
+	// Migration: add identity_commitment column for existing databases that
+	// predate the sealed-sender feature. SQLite returns an error if the column
+	// already exists; we ignore it.
+	db.Exec(`ALTER TABLE users ADD COLUMN identity_commitment TEXT NOT NULL DEFAULT ''`)
 	return &DB{db: db}, nil
 }
 
@@ -156,7 +187,7 @@ func (d *DB) UpdateUserAvatar(discordID, avatarURL string) {
 }
 
 func (d *DB) ListUsers() []protocol.User {
-	rows, err := d.db.Query(`SELECT username, ed25519_pub FROM users`)
+	rows, err := d.db.Query(`SELECT username, ed25519_pub, COALESCE(identity_commitment,'') FROM users`)
 	if err != nil {
 		return nil
 	}
@@ -164,7 +195,7 @@ func (d *DB) ListUsers() []protocol.User {
 	var out []protocol.User
 	for rows.Next() {
 		var u protocol.User
-		if err := rows.Scan(&u.Name, &u.PubKey); err != nil {
+		if err := rows.Scan(&u.Name, &u.PubKey, &u.IdentityCommitment); err != nil {
 			return out
 		}
 		out = append(out, u)
@@ -178,52 +209,30 @@ func (d *DB) UserExistsByPubKey(pub string) bool {
 	return n > 0
 }
 
-// RegisterUser implements Storage for CLI clients (no Discord SSO).
-func (d *DB) RegisterUser(name, pubKey string) *protocol.User {
+// RegisterUserWithCommitment registers a user and stores their ZK identity commitment.
+func (d *DB) RegisterUserWithCommitment(name, pubKey, identityCommitment string) *protocol.User {
 	d.db.Exec(
-		`INSERT OR IGNORE INTO users (discord_id, username, avatar_url, ed25519_pub, x25519_pub, encrypted_privkey, key_salt, key_iterations)
-		 VALUES (?, ?, '', ?, '', '', '', 0)`,
-		"cli:"+pubKey, name, pubKey,
+		`INSERT OR IGNORE INTO users (discord_id, username, avatar_url, ed25519_pub, x25519_pub, encrypted_privkey, key_salt, key_iterations, identity_commitment)
+		 VALUES (?, ?, '', ?, '', '', '', 0, ?)`,
+		"cli:"+pubKey, name, pubKey, identityCommitment,
 	)
 	return &protocol.User{Name: name, PubKey: pubKey}
+}
+
+// GetIdentityCommitment returns the ZK identity commitment for a user by their Ed25519 pubkey.
+func (d *DB) GetIdentityCommitment(pubKey string) (string, error) {
+	var commitment string
+	err := d.db.QueryRow(
+		`SELECT identity_commitment FROM users WHERE ed25519_pub = ?`, pubKey).Scan(&commitment)
+	if err != nil {
+		return "", err
+	}
+	return commitment, nil
 }
 
 // UserExists implements Storage.
 func (d *DB) UserExists(pubKey string) bool {
 	return d.UserExistsByPubKey(pubKey)
-}
-
-// --- Sealed Keys ---
-
-func (d *DB) StoreKeys(guildID, recipientPub string, keys []protocol.SealedKeyEntry) {
-	for _, k := range keys {
-		d.db.Exec(
-			`INSERT OR REPLACE INTO sealed_keys (guild_id, recipient_pub, sealed_key_b64, sealer_pub)
-			 VALUES (?, ?, ?, ?)`,
-			guildID, recipientPub, k.SealedKeyB64, k.SealerPub,
-		)
-	}
-}
-
-func (d *DB) GetKeys(guildID, recipientPub string) []protocol.SealedKeyEntry {
-	rows, err := d.db.Query(
-		`SELECT sealed_key_b64, sealer_pub FROM sealed_keys WHERE guild_id = ? AND recipient_pub = ?`,
-		guildID, recipientPub)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	var out []protocol.SealedKeyEntry
-	for rows.Next() {
-		var e protocol.SealedKeyEntry
-		rows.Scan(&e.SealedKeyB64, &e.SealerPub)
-		out = append(out, e)
-	}
-	return out
-}
-
-func (d *DB) RemoveKeys(guildID, pubKey string) {
-	d.db.Exec(`DELETE FROM sealed_keys WHERE guild_id = ? AND recipient_pub = ?`, guildID, pubKey)
 }
 
 // --- Messages ---
@@ -410,6 +419,59 @@ func (d *DB) ListDMConversations(pubKey string) []string {
 	return out
 }
 
+// --- State Blobs ---
+
+func (d *DB) SetStateBlob(guildID string, epoch int, encryptedBlobB64 string) error {
+	_, err := d.db.Exec(
+		`INSERT OR REPLACE INTO guild_state_blobs (guild_id, epoch, encrypted_blob_b64) VALUES (?, ?, ?)`,
+		guildID, epoch, encryptedBlobB64)
+	return err
+}
+
+func (d *DB) GetStateBlob(guildID string) (int, string, error) {
+	var epoch int
+	var blob string
+	err := d.db.QueryRow(
+		`SELECT epoch, encrypted_blob_b64 FROM guild_state_blobs WHERE guild_id = ?`, guildID).Scan(&epoch, &blob)
+	if err != nil {
+		return 0, "", err
+	}
+	return epoch, blob, nil
+}
+
+// --- Sealed Keys V2 (Poseidon-hashed recipients) ---
+
+func (d *DB) StoreKeysV2(guildID string, keys []protocol.SealedKeyV2) error {
+	for _, k := range keys {
+		_, err := d.db.Exec(
+			`INSERT OR REPLACE INTO sealed_keys_v2 (guild_id, recipient_hash, sealed_key_b64, sealer_pub, epoch) VALUES (?, ?, ?, ?, ?)`,
+			guildID, k.RecipientHash, k.SealedKeyB64, k.SealerPub, k.Epoch)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) GetKeysV2(guildID, recipientHash string) ([]protocol.SealedKeyV2, error) {
+	rows, err := d.db.Query(
+		`SELECT recipient_hash, sealed_key_b64, sealer_pub, epoch FROM sealed_keys_v2 WHERE guild_id = ? AND recipient_hash = ?`,
+		guildID, recipientHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.SealedKeyV2
+	for rows.Next() {
+		var k protocol.SealedKeyV2
+		if err := rows.Scan(&k.RecipientHash, &k.SealedKeyB64, &k.SealerPub, &k.Epoch); err != nil {
+			return out, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
 // --- Guild member avatars (encrypted per-guild) ---
 
 func (d *DB) SetGuildMemberAvatar(guildID, memberPub, encryptedAvatarB64 string) error {
@@ -436,4 +498,45 @@ func (d *DB) GetGuildMemberAvatars(guildID string) ([]GuildMemberAvatar, error) 
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// --- Nullifier tracking (sealed sender rate limiting) ---
+
+// RecordNullifier increments the usage count for a (nullifier, scope, guild) tuple.
+// Returns the new count after incrementing.
+func (d *DB) RecordNullifier(guildID, nullifier, nullifierScope string) (int, error) {
+	now := time.Now()
+	_, err := d.db.Exec(
+		`INSERT INTO nullifier_usage (nullifier, nullifier_scope, guild_id, msg_count, first_seen)
+		 VALUES (?, ?, ?, 1, ?)
+		 ON CONFLICT(nullifier, nullifier_scope, guild_id)
+		 DO UPDATE SET msg_count = msg_count + 1`,
+		nullifier, nullifierScope, guildID, now)
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	d.db.QueryRow(
+		`SELECT msg_count FROM nullifier_usage WHERE nullifier = ? AND nullifier_scope = ? AND guild_id = ?`,
+		nullifier, nullifierScope, guildID).Scan(&count)
+	return count, nil
+}
+
+// --- User Guilds Blob ---
+
+func (d *DB) SetUserGuildsBlob(pubKeyHash, encryptedBlobB64 string) error {
+	_, err := d.db.Exec(
+		`INSERT OR REPLACE INTO user_guilds_blobs (pub_key_hash, encrypted_blob_b64) VALUES (?, ?)`,
+		pubKeyHash, encryptedBlobB64)
+	return err
+}
+
+func (d *DB) GetUserGuildsBlob(pubKeyHash string) (string, error) {
+	var blob string
+	err := d.db.QueryRow(
+		`SELECT encrypted_blob_b64 FROM user_guilds_blobs WHERE pub_key_hash = ?`, pubKeyHash).Scan(&blob)
+	if err != nil {
+		return "", err
+	}
+	return blob, nil
 }

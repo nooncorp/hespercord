@@ -11,8 +11,8 @@ type memGuild struct {
 	ID          string
 	Name        string
 	OwnerPubKey string
-	Members     []string // ordered pubkeys
-	memberSet   map[string]bool
+	memberRoot  []byte // 32-byte Poseidon Merkle root (nil if not set)
+	epoch       int
 }
 
 // MemoryGuildState is the in-memory PoC implementation of GuildState.
@@ -33,8 +33,6 @@ func (m *MemoryGuildState) CreateGuild(name, ownerPubKey string) (string, error)
 		ID:          id,
 		Name:        name,
 		OwnerPubKey: ownerPubKey,
-		Members:     []string{ownerPubKey},
-		memberSet:   map[string]bool{ownerPubKey: true},
 	}
 	m.guilds[id] = g
 	return id, nil
@@ -47,88 +45,37 @@ func (m *MemoryGuildState) GetGuild(id string) (*GuildInfo, error) {
 	if !ok {
 		return nil, fmt.Errorf("guild %s not found", id)
 	}
-	return g.toInfo(), nil
-}
-
-func (m *MemoryGuildState) ListGuildsForUser(pubKey string) ([]GuildInfo, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	var out []GuildInfo
-	for _, g := range m.guilds {
-		if g.memberSet[pubKey] {
-			out = append(out, *g.toInfo())
-		}
-	}
-	return out, nil
-}
-
-func (m *MemoryGuildState) AddMember(guildID, pubKey string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g, ok := m.guilds[guildID]
-	if !ok {
-		return fmt.Errorf("guild %s not found", guildID)
-	}
-	if g.memberSet[pubKey] {
-		return fmt.Errorf("already a member")
-	}
-	g.memberSet[pubKey] = true
-	g.Members = append(g.Members, pubKey)
-	return nil
-}
-
-func (m *MemoryGuildState) RemoveMember(guildID, pubKey string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g, ok := m.guilds[guildID]
-	if !ok {
-		return fmt.Errorf("guild %s not found", guildID)
-	}
-	if !g.memberSet[pubKey] {
-		return fmt.Errorf("not a member")
-	}
-	if g.OwnerPubKey == pubKey {
-		return fmt.Errorf("cannot remove the guild owner")
-	}
-	delete(g.memberSet, pubKey)
-	for i, pk := range g.Members {
-		if pk == pubKey {
-			g.Members = append(g.Members[:i], g.Members[i+1:]...)
-			break
-		}
-	}
-	return nil
-}
-
-func (m *MemoryGuildState) IsMember(guildID, pubKey string) (bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	g, ok := m.guilds[guildID]
-	if !ok {
-		return false, fmt.Errorf("guild %s not found", guildID)
-	}
-	return g.memberSet[pubKey], nil
-}
-
-func (m *MemoryGuildState) ListMembers(guildID string) ([]string, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	g, ok := m.guilds[guildID]
-	if !ok {
-		return nil, fmt.Errorf("guild %s not found", guildID)
-	}
-	out := make([]string, len(g.Members))
-	copy(out, g.Members)
-	return out, nil
-}
-
-func (g *memGuild) toInfo() *GuildInfo {
-	members := make([]string, len(g.Members))
-	copy(members, g.Members)
 	return &GuildInfo{
 		ID:          g.ID,
 		Name:        g.Name,
 		OwnerPubKey: g.OwnerPubKey,
-		Members:     members,
+	}, nil
+}
+
+func (m *MemoryGuildState) SetMemberRoot(guildID string, root []byte, epoch int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.guilds[guildID]
+	if !ok {
+		return fmt.Errorf("guild %s not found", guildID)
 	}
+	g.memberRoot = make([]byte, len(root))
+	copy(g.memberRoot, root)
+	g.epoch = epoch
+	return nil
+}
+
+func (m *MemoryGuildState) GetMemberRoot(guildID string) ([]byte, int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.guilds[guildID]
+	if !ok {
+		return nil, 0, fmt.Errorf("guild %s not found", guildID)
+	}
+	if g.memberRoot == nil {
+		return nil, 0, nil
+	}
+	root := make([]byte, len(g.memberRoot))
+	copy(root, g.memberRoot)
+	return root, g.epoch, nil
 }
